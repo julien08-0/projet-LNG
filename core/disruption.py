@@ -296,7 +296,7 @@ if __name__ == "__main__":
 
     # --- Vessel delay ---
     vessel = next(v for v in VESSELS if v["id"] == "VESSEL-QF-01")
-    cargo  = next(c for c in CARGOES if c["id"] == "LNG-C01")
+    cargo  = next(c for c in CARGOES if c["id"] == "LNG-C02")
     terms  = {t["id"]: t for t in TERMINALS}
 
     vessel_position = {"id": vessel["id"], "lat": vessel["current_lat"], "lon": vessel["current_lon"]}

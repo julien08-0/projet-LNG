@@ -234,9 +234,10 @@ if __name__ == "__main__":
 
     if "--refresh" in sys.argv:
         # Covers the full spot window (horizon + core/spot.py's 60-day
-        # settlement buffer), plus a week before day 0 so day 0 has a
-        # prior close to carry forward (2025-03-01 is a Saturday).
-        start = sim_start - timedelta(days=10)
+        # settlement buffer), and starts ~3 months before day 0: oil-indexed
+        # contracts average Brent over the 3 months BEFORE delivery/loading
+        # (core/pricing.py), and day 0 needs a prior close to carry forward.
+        start = sim_start - timedelta(days=100)
         end   = sim_start + timedelta(days=SPOT_HORIZON_DAYS + 60 + 10)
         print(f"\n-- Downloading {start} -> {end} --")
         for name, count in refresh_market_history(start, end).items():

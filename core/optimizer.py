@@ -356,6 +356,11 @@ if __name__ == "__main__":
     else:
         print("  none")
 
+    # Every contract in the book is a firm commitment: the base fleet must
+    # cover all of them (one vessel per cargo).
+    assert not result_margin["unassigned"], f"contracts left unserved: {result_margin['unassigned']}"
+    print(f"  OK, all {len(CARGOES)} contracts are served by the fleet")
+
     total_priority = sum(e["margin"]["net_margin_usd"] for e in enriched_priority if e["feasible"])
     total_margin    = sum(e["margin"]["net_margin_usd"] for e in enriched_margin    if e["feasible"])
     gain = total_margin - total_priority

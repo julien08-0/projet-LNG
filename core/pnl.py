@@ -1,15 +1,20 @@
 # core/pnl.py
-# Economic destination selection: net margin per (cargo, vessel, destination).
+# Contract P&L: net margin per (cargo, vessel, destination), and the
+# economic destination choice for flexible cargoes.
 #
-# DES cargoes let the seller choose the discharge terminal that maximizes
-# net margin (JKM vs TTF arbitrage). FOB cargoes have a fixed destination
-# (buyer nominates) — the margin is still computed, but there's nothing to
-# choose.
+# Every cargo has a purchase formula (its supply contract) and a sale
+# formula (how the buyer pays) — see core/pricing.py and data/cargoes.py.
+#   net margin = sale x delivered volume - purchase x loaded volume
+#                - freight - canal toll - demurrage  (+ BOG burnt as fuel)
 #
-# Phase 1 scope: destination choice is optimized economically for an
-# assignment already fixed by priority (core/optimizer.py). Coupling
-# vessel+destination in a single MILP objective is a Phase 2 extension —
-# see CONTEXT.md.
+# Two figures per cargo, same principle as core/spot.py:
+#   net_margin_usd          : at decision time (config.SIM_START_DATE) —
+#                             formulas evaluated on the closes known then,
+#                             unknown future closes assumed flat.
+#   realized_net_margin_usd : the same formulas on the real closes of
+#                             their averaging periods.
+# The destination (flexible cargoes) and the vessel (core/optimizer.py)
+# are chosen on the decision-time figure — the only one known when deciding.
 
 import sys
 import os
@@ -17,11 +22,23 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from datetime import datetime, timedelta
 
-from config import TERMINAL_PRICE_MARKER, FREIGHT_RATE_USD_PER_DAY, DEMURRAGE_RATE
+from config import (FREIGHT_RATE_USD_PER_DAY, DEMURRAGE_RATE, SIM_START_DATE,
+                    SUPPLY_PRICING_BY_TERMINAL, DEFAULT_SALE_PRICING)
 from core.routing import build_route
 from core.physics import calculate_eta, calculate_boiloff, calculate_demurrage
 from core.constraints import check_draft_compatibility, check_laycan_compliance
-from core.market import get_market_snapshot, get_price_on
+from core.market import get_market_snapshot
+from core.pricing import price_formula
+
+
+def _delivery_status(eta_iso, cargo):
+    """'early' / 'in window' / 'late' vs the contractual delivery window."""
+    eta = datetime.fromisoformat(eta_iso)
+    if eta < datetime.fromisoformat(cargo["delivery_window_start"]):
+        return "early"
+    if eta > datetime.fromisoformat(cargo["delivery_window_end"]):
+        return "late"
+    return "in window"
 
 
 # ---------------------------------------------------------------------------
@@ -29,17 +46,19 @@ from core.market import get_market_snapshot, get_price_on
 # ---------------------------------------------------------------------------
 
 def calculate_cargo_margin(cargo, vessel, loading_terminal, destination_terminal,
-                            closed_chokepoints=None, market_snapshot=None):
+                            closed_chokepoints=None, market_snapshot=None, as_of=SIM_START_DATE):
     """
     Full P&L for delivering `cargo`, carried by `vessel`, from
-    `loading_terminal` to `destination_terminal`.
+    `loading_terminal` to `destination_terminal`, decided on `as_of`.
 
-    market_snapshot (core.market.get_market_snapshot() shape) lets callers
-    fetch prices once and reuse them across many calls — if omitted, a
-    fallback snapshot is fetched here (no live network call by default).
+    market_snapshot (core.market.get_market_snapshot() shape) is only the
+    fallback for a formula the price history can't evaluate (e.g. cargoes
+    dated outside data/market_history.csv) — fetched once by callers and
+    reused across a batch.
 
     Returns a dict. When infeasible (draft or blocked route): {feasible: False, reason, destination_id}.
-    When feasible: feasible=True plus the full cost breakdown and net_margin_usd.
+    When feasible: feasible=True plus the full cost breakdown, net_margin_usd
+    (decision time) and realized_net_margin_usd (None if not yet knowable).
     """
     draft = check_draft_compatibility(vessel["vessel_class"], destination_terminal["max_draft_m"])
     if not draft["compatible"]:
@@ -53,9 +72,6 @@ def calculate_cargo_margin(cargo, vessel, loading_terminal, destination_terminal
 
     if market_snapshot is None:
         market_snapshot = get_market_snapshot()
-
-    marker = TERMINAL_PRICE_MARKER[destination_terminal["id"]]
-    price = market_snapshot[marker]["price_usd_mmbtu"]
 
     loading_start = datetime.fromisoformat(cargo["laycan_start"])
     loading_end   = loading_start + timedelta(hours=24)
@@ -75,11 +91,18 @@ def calculate_cargo_margin(cargo, vessel, loading_terminal, destination_terminal
         ambient_temp_celsius=28.0,
     )
 
-    revenue_usd        = cargo["volume_mmbtu"] * price
-    bog_cost_usd        = bog["gross_bog_mmbtu"] * price
-    net_bog_cost_usd    = bog_cost_usd - bog["bunker_saving_usd"]
-    transport_cost_usd  = FREIGHT_RATE_USD_PER_DAY[vessel["vessel_class"]] * eta["transit_days"]
-    canal_toll_usd       = route["canal_toll_usd"]
+    # Prices: sale and purchase formulas, decision-time estimate + realized.
+    sale_formula     = cargo.get("sale_pricing", DEFAULT_SALE_PRICING)
+    purchase_formula = cargo.get("purchase_pricing", SUPPLY_PRICING_BY_TERMINAL.get(cargo["loading_terminal"]))
+    sale = price_formula(sale_formula, cargo, destination_terminal["id"], eta["eta_iso"], as_of, market_snapshot)
+    if purchase_formula is not None:
+        purchase = price_formula(purchase_formula, cargo, destination_terminal["id"], eta["eta_iso"],
+                                 as_of, market_snapshot)
+    else:   # no supply contract modeled for this terminal -> no purchase cost
+        purchase = {"index": None, "text": "none modeled", "window": None, "estimate": 0.0, "realized": 0.0}
+
+    transport_cost_usd = FREIGHT_RATE_USD_PER_DAY[vessel["vessel_class"]] * eta["transit_days"]
+    canal_toll_usd     = route["canal_toll_usd"]
 
     # Demurrage: is the vessel late arriving at the loading terminal?
     # Real routed distance (consistent with core.optimizer's reachability
@@ -106,30 +129,37 @@ def calculate_cargo_margin(cargo, vessel, loading_terminal, destination_terminal
     else:
         demurrage_usd = 0.0
 
-    net_margin_usd = revenue_usd - net_bog_cost_usd - transport_cost_usd - canal_toll_usd - demurrage_usd
+    def margin_at(sale_price, purchase_price):
+        """Every price-dependent line at one (sale, purchase) price pair.
+        BOG is valued at the sale price — it's gas that never gets delivered."""
+        revenue       = cargo["volume_mmbtu"] * sale_price
+        bog_cost      = bog["gross_bog_mmbtu"] * sale_price
+        net_bog_cost  = bog_cost - bog["bunker_saving_usd"]
+        purchase_cost = cargo["volume_mmbtu"] * purchase_price
+        net = revenue - net_bog_cost - purchase_cost - transport_cost_usd - canal_toll_usd - demurrage_usd
+        return revenue, bog_cost, net_bog_cost, purchase_cost, net
 
-    # Decision vs outcome: the destination is chosen on the snapshot price
-    # (known at decision time), but the cargo is actually sold at the REAL
-    # close on its arrival date. Only revenue and BOG (valued at the sell
-    # price) are re-priced; every other cost is price-independent. None
-    # when the price history doesn't cover the arrival date.
-    realized = get_price_on(marker, eta["eta_iso"])
-    if realized is not None:
-        realized_price = realized["price"]
-        realized_net_bog_cost_usd = bog["gross_bog_mmbtu"] * realized_price - bog["bunker_saving_usd"]
-        realized_net_margin_usd = round(
-            cargo["volume_mmbtu"] * realized_price - realized_net_bog_cost_usd
-            - transport_cost_usd - canal_toll_usd - demurrage_usd, 2)
+    revenue_usd, bog_cost_usd, net_bog_cost_usd, purchase_cost_usd, net_margin_usd = \
+        margin_at(sale["estimate"], purchase["estimate"])
+
+    if sale["realized"] is not None and purchase["realized"] is not None:
+        realized_net_margin_usd = round(margin_at(sale["realized"], purchase["realized"])[4], 2)
     else:
-        realized_price = realized_net_margin_usd = None
+        realized_net_margin_usd = None
 
     return {
         "feasible":           True,
         "destination_id":     destination_terminal["id"],
-        "price_marker":       marker,
-        "price_usd_mmbtu":    price,
+        "price_marker":       sale["index"],
+        "price_usd_mmbtu":    sale["estimate"],
+        "sale_formula":       sale["text"],
+        "sale_window":        sale["window"],
+        "purchase_formula":   purchase["text"],
+        "purchase_window":    purchase["window"],
+        "purchase_price_usd_mmbtu": purchase["estimate"],
         "transit_days":       eta["transit_days"],
         "revenue_usd":        round(revenue_usd, 2),
+        "purchase_cost_usd":  round(purchase_cost_usd, 2),
         "gross_bog_mmbtu":    bog["gross_bog_mmbtu"],
         "bog_cost_usd":       round(bog_cost_usd, 2),
         "bunker_saving_usd":  bog["bunker_saving_usd"],
@@ -139,10 +169,11 @@ def calculate_cargo_margin(cargo, vessel, loading_terminal, destination_terminal
         "demurrage_usd":      round(demurrage_usd, 2),
         "net_margin_usd":     round(net_margin_usd, 2),
         "arrival_date":       eta["eta_iso"][:10],
-        "realized_price_usd_mmbtu": realized_price,
-        "realized_net_margin_usd":  realized_net_margin_usd,
+        "delivery_status":    _delivery_status(eta["eta_iso"], cargo),
+        "realized_price_usd_mmbtu":          sale["realized"],
+        "realized_purchase_price_usd_mmbtu": purchase["realized"],
+        "realized_net_margin_usd":           realized_net_margin_usd,
     }
-
 
 # ---------------------------------------------------------------------------
 # Best destination for a cargo
@@ -281,8 +312,9 @@ if __name__ == "__main__":
     result = assign_cargoes(CARGOES, VESSELS, TERMINALS)
     assigned_vessel_id = {a["cargo_id"]: a["vessel_id"] for a in result["assignments"]}
 
-    # LNG-C01 (normal DES case) and LNG-C04 (tight short-haul DES case)
-    for cargo_id in ["LNG-C01", "LNG-C04"]:
+    # Destination decision for every assigned flexible cargo (fixed-destination
+    # contracts have nothing to choose).
+    for cargo_id in [c["id"] for c in CARGOES if c["discharge_terminal"] is None and c["id"] in assigned_vessel_id]:
         cargo  = cargoes_by_id[cargo_id]
         vessel = vessels_by_id[assigned_vessel_id[cargo_id]]
         decision = best_destination_for_cargo(cargo, vessel, terminals_by_id)
@@ -302,15 +334,39 @@ if __name__ == "__main__":
 
     print(f"\n  Total fleet net margin: ${total_margin:,.0f}")
 
-    print("\n-- Decision price (known at sim start) vs real close on arrival --")
+    print("\n-- Decision (formulas on closes known at sim start) vs realized (real closes) --")
+    from core.pricing import price_formula
     for e in enriched:
         if not e["feasible"]:
             continue
         m = e["margin"]
-        assert m["realized_price_usd_mmbtu"] is not None, f"{e['cargo_id']}: arrival {m['arrival_date']} not covered"
-        assert m["realized_price_usd_mmbtu"] == get_price_on(m["price_marker"], m["arrival_date"])["price"]
-        print(f"  {e['cargo_id']:<10} {m['price_marker']} decided @ ${m['price_usd_mmbtu']:.2f} -> "
-              f"arrival {m['arrival_date']} real @ ${m['realized_price_usd_mmbtu']:.2f}  "
-              f"margin ${m['net_margin_usd']:,.0f} -> realized ${m['realized_net_margin_usd']:,.0f}")
+        cargo = cargoes_by_id[e["cargo_id"]]
+        print(f"  {e['cargo_id']:<8} -> {m['destination_id']:<15} arrival {m['arrival_date']} ({m['delivery_status']})")
+        print(f"     buy  {m['purchase_formula']:<52} ${m['purchase_price_usd_mmbtu']:>6.3f} -> ${m['realized_purchase_price_usd_mmbtu']:.3f}")
+        print(f"     sell {m['sale_formula']:<52} ${m['price_usd_mmbtu']:>6.3f} -> ${m['realized_price_usd_mmbtu']:.3f}")
+        print(f"     margin ${m['net_margin_usd']:,.0f} -> realized ${m['realized_net_margin_usd']:,.0f}")
+
+        assert m["realized_net_margin_usd"] is not None, f"{e['cargo_id']}: realized not covered by the history"
+
+        # P&L identity: net = revenue - net BOG - purchase - freight - canal - demurrage
+        identity = (m["revenue_usd"] - m["net_bog_cost_usd"] - m["purchase_cost_usd"]
+                    - m["transport_cost_usd"] - m["canal_toll_usd"] - m["demurrage_usd"])
+        assert abs(identity - m["net_margin_usd"]) < 1.0, f"{e['cargo_id']}: P&L lines don't add up"
+        assert m["purchase_cost_usd"] > 0, f"{e['cargo_id']}: purchase cost missing"
+
+        # Realized margin moves exactly by the price changes on each leg.
+        d_sale = m["realized_price_usd_mmbtu"] - m["price_usd_mmbtu"]
+        d_buy  = m["realized_purchase_price_usd_mmbtu"] - m["purchase_price_usd_mmbtu"]
+        expected_delta = (cargo["volume_mmbtu"] - m["gross_bog_mmbtu"]) * d_sale - cargo["volume_mmbtu"] * d_buy
+        assert abs((m["realized_net_margin_usd"] - m["net_margin_usd"]) - expected_delta) < 1.0
+
+        # A formula whose whole averaging window ends before the decision
+        # date is already fully known: no surprise on that leg.
+        for leg, est, real, window in [("sale", m["price_usd_mmbtu"], m["realized_price_usd_mmbtu"], m["sale_window"]),
+                                       ("buy", m["purchase_price_usd_mmbtu"], m["realized_purchase_price_usd_mmbtu"], m["purchase_window"])]:
+            if window[1] < datetime.fromisoformat(SIM_START_DATE).date():
+                assert est == real, f"{e['cargo_id']} {leg}: window fully in the past but estimate != realized"
+
+    print("  OK, P&L identity holds, realized delta = volume x price moves, past-only windows carry no surprise")
 
     print("\nOK")

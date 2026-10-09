@@ -232,6 +232,37 @@ HH_INDEXATION_FACTOR       = 1.15
 LIQUEFACTION_FEE_USD_MMBTU = 3.00
 
 # ---------------------------------------------------------------------------
+# Contract pricing formulas (core/pricing.py)
+# ---------------------------------------------------------------------------
+# A formula is {"index", "slope", "constant", "period"}:
+#   price ($/mmBtu) = slope x average(index over period) + constant
+#   index  : "JKM" | "TTF" | "HH" | "BRENT" ($/bbl — slope is then the usual
+#            "% of Brent" oil-indexation slope) | "DESTINATION" (the hub of
+#            whichever terminal the cargo is delivered to)
+#   period : "delivery_month"      — calendar month of the contractual delivery window
+#            "loading_month"       — calendar month of the laycan
+#            "3m_before_delivery"  — the 3 calendar months before the delivery month
+#            "3m_before_loading"   — the 3 calendar months before the loading month
+#            "arrival_day"         — single close on the actual arrival date (spot sale)
+#
+# Supply (purchase) side, by loading terminal — a cargo can override it
+# with its own "purchase_pricing".
+SUPPLY_PRICING_BY_TERMINAL = {
+    # US Gulf FOB offtake, Cheniere-style SPA: 115% HH (loading month) + tolling fee.
+    "SABINE-PASS": {"index": "HH", "slope": HH_INDEXATION_FACTOR,
+                    "constant": LIQUEFACTION_FEE_USD_MMBTU, "period": "loading_month"},
+    # Qatari term supply, oil-indexed FOB with a 3-month Brent lag (assumed
+    # slope — typical term slopes sit around 11-13% of Brent).
+    "RAS-LAFFAN":  {"index": "BRENT", "slope": 0.115, "constant": 0.0,
+                    "period": "3m_before_loading"},
+}
+
+# Sale side when a cargo has no "sale_pricing" of its own: sold at the hub
+# price of the destination it's delivered to, on arrival (uncommitted /
+# spot-like cargo — the destination choice is then an arbitrage decision).
+DEFAULT_SALE_PRICING = {"index": "DESTINATION", "slope": 1.0, "constant": 0.0, "period": "arrival_day"}
+
+# ---------------------------------------------------------------------------
 # Freight rates (simulated charter cost by vessel class, USD/day)
 # ---------------------------------------------------------------------------
 

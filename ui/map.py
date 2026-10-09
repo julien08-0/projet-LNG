@@ -445,10 +445,9 @@ def _job_why_text(job):
         return (f"Bought {d['buy_marker']} @ ${d['buy_price_usd_mmbtu']:.2f}, "
                 f"selling {d['sell_marker']} @ ${d['expected_sell_price_usd_mmbtu']:.2f} (expected)")
 
-    if job["contract_type"] == "FOB":
-        return "Fixed destination (FOB contract)"
-
     candidates = job["candidates"]
+    if len(candidates) <= 1:
+        return f"Fixed destination ({job['contract_type']} contract)"
     if len(candidates) > 1:
         best, second = candidates[0], candidates[1]
         delta = (best["net_margin_usd"] - second["net_margin_usd"]) / 1e6
@@ -679,14 +678,20 @@ def render_map():
         unsafe_allow_html=True,
     )
 
-    contract_margin = sum(a["margin"]["net_margin_usd"] for a in enriched if a["feasible"])
+    # Realized on both books, so the two halves are on the same basis: a
+    # contract falls back to its decision-time margin only when its real
+    # prices aren't in the history yet.
+    contract_margin = sum(
+        a["margin"]["realized_net_margin_usd"] if a["margin"]["realized_net_margin_usd"] is not None
+        else a["margin"]["net_margin_usd"]
+        for a in enriched if a["feasible"])
     spot_realized   = spot_sim["summary"]["total_realized_margin_usd"]
     total_pnl       = contract_margin + spot_realized
 
     hero_metric(
         "Total net P&L",
         f"${total_pnl/1e6:,.1f}M",
-        sublabel=f"Contracts ${contract_margin/1e6:,.1f}M + Spot (realized) ${spot_realized/1e6:,.1f}M",
+        sublabel=f"Contracts (realized) ${contract_margin/1e6:,.1f}M + Spot (realized) ${spot_realized/1e6:,.1f}M",
         accent=STATUS_GOOD if total_pnl >= 0 else STATUS_CRITICAL,
         label_size=SUBTITLE_SIZE, label_weight=SUBTITLE_WEIGHT,
         label_color=TEXT_PRIMARY, label_uppercase=False,

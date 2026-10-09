@@ -85,9 +85,10 @@ def candidates_to_dataframe(candidates):
     for c in candidates:
         rows.append({
             "Destination":    c["destination_id"],
-            "Marker":         c["price_marker"],
-            "Price $/mmBtu":  round(c["price_usd_mmbtu"], 2),
+            "Sale index":     c["price_marker"],
+            "Sale $/mmBtu":   round(c["price_usd_mmbtu"], 2),
             "Revenue $":      round(c["revenue_usd"]),
+            "Purchase $":     round(c["purchase_cost_usd"]),
             "Net BOG cost $": round(c["net_bog_cost_usd"]),
             "Transport $":    round(c["transport_cost_usd"]),
             "Canal toll $":   round(c["canal_toll_usd"]),
@@ -123,26 +124,48 @@ def _margin_chart(feasible_sorted):
     return fig
 
 
+def _signed_usd(value):
+    return f"{'+' if value >= 0 else '−'}{_fmt_usd(abs(value))}"
+
+
+def _price_leg_html(label, formula, estimate, realized):
+    """One pricing leg: formula, price estimated at decision -> real price."""
+    real = f"${realized:.2f}" if realized is not None else "not yet known"
+    return (f"<div style='font-size:0.78rem;color:{TEXT_MUTED};margin-bottom:1px;'>"
+            f"<span style='display:inline-block;min-width:3.2em;'>{label}</span>"
+            f"<span style='color:{TEXT_PRIMARY};'>{formula}</span> · "
+            f"decision ${estimate:.2f} → real {real}</div>")
+
+
+DELIVERY_STATUS_COLOR = {"in window": STATUS_GOOD, "early": TEXT_MUTED, "late": STATUS_CRITICAL}
+
+
 def _detail_row(cargo, a):
     flexible = cargo["discharge_terminal"] is None
     type_color = VESSEL_PALETTE[6] if flexible else TERMINAL_LOAD_COLOR
-    type_label = "DES" if flexible else "FOB"
+    m = a["margin"]
 
     st.markdown(
         f"<div style='font-size:0.85rem;color:{TEXT_MUTED};margin-bottom:2px;'>"
-        f"{badge_html(a['cargo_id'], type_color)} {badge_html(type_label, TEXT_MUTED)} "
+        f"{badge_html(a['cargo_id'], type_color)} {badge_html(cargo['contract_type'], TEXT_MUTED)} "
         f"<span style='color:{TEXT_PRIMARY};margin-left:4px;'>{a['vessel_id']} → "
-        f"{a['discharge_terminal']}</span></div>",
+        f"{a['discharge_terminal']}</span> · arrival {m['arrival_date']} "
+        f"<span style='color:{DELIVERY_STATUS_COLOR[m['delivery_status']]};'>({m['delivery_status']})</span>"
+        f"</div>",
         unsafe_allow_html=True,
     )
-    m = a["margin"]
+    st.markdown(
+        _price_leg_html("Buy", m["purchase_formula"], m["purchase_price_usd_mmbtu"],
+                        m["realized_purchase_price_usd_mmbtu"])
+        + _price_leg_html("Sell", m["sale_formula"], m["price_usd_mmbtu"], m["realized_price_usd_mmbtu"]),
+        unsafe_allow_html=True,
+    )
     if m["realized_net_margin_usd"] is not None:
         delta = m["realized_net_margin_usd"] - m["net_margin_usd"]
         st.markdown(
             f"<div style='font-size:0.78rem;color:{TEXT_MUTED};margin-bottom:2px;'>"
-            f"{m['price_marker']} decided @ ${m['price_usd_mmbtu']:.2f} → arrival {m['arrival_date']} "
-            f"real @ ${m['realized_price_usd_mmbtu']:.2f} · realized {_fmt_usd(m['realized_net_margin_usd'])} "
-            f"<span style='color:{STATUS_GOOD if delta >= 0 else STATUS_CRITICAL};'>({'+' if delta >= 0 else '−'}{_fmt_usd(abs(delta))})</span></div>",
+            f"Margin: decision {_fmt_usd(m['net_margin_usd'])} → realized {_fmt_usd(m['realized_net_margin_usd'])} "
+            f"<span style='color:{STATUS_GOOD if delta >= 0 else STATUS_CRITICAL};'>({_signed_usd(delta)})</span></div>",
             unsafe_allow_html=True,
         )
     if len(a["candidates"]) > 1:
@@ -167,22 +190,24 @@ def render_pnl():
     infeasible = [a for a in enriched if not a["feasible"]]
     total_margin = sum(a["margin"]["net_margin_usd"] for a in feasible)
 
-    # Decided on the real closes known at sim start; settled at the real
-    # close of each cargo's arrival date (core/pnl.py).
+    # Decided on the closes known at sim start; settled with the real closes
+    # of each formula's averaging period (core/pnl.py, core/pricing.py).
     settled = [a for a in feasible if a["margin"]["realized_net_margin_usd"] is not None]
     total_realized = sum(a["margin"]["realized_net_margin_usd"] for a in settled)
     total_decided  = sum(a["margin"]["net_margin_usd"] for a in settled)
-    sublabel = (f"Realized at real arrival-day prices: ${total_realized/1e6:,.1f}M · "
-                f"Surprise: ${(total_realized - total_decided)/1e6:+,.1f}M"
+    sublabel = (f"Realized with real prices: ${total_realized/1e6:,.1f}M · "
+                f"Surprise: {_signed_usd(total_realized - total_decided)}"
                 if settled else None)
 
     hero_metric("Total fleet net margin (at decision)", f"${total_margin/1e6:,.1f}M",
                 sublabel=sublabel,
                 accent=STATUS_GOOD if total_margin >= 0 else STATUS_CRITICAL)
     st.caption(
-        f"Destinations are chosen on the real market closes known at the start of the "
-        f"simulation ({SIM_START_DATE}); each cargo is then valued at the real close of "
-        f"its arrival date. The gap is market risk taken during transit."
+        f"Each cargo is bought and sold on its contract formulas (oil-indexed, hub-indexed "
+        f"or Henry Hub-linked). Decisions use the real closes known on {SIM_START_DATE}, "
+        f"future closes assumed flat; the realized figure re-prices the same formulas with "
+        f"the real closes of their averaging periods. A formula averaged over a period "
+        f"already in the past (e.g. Brent with a 3-month lag) carries no surprise."
     )
 
     feasible_sorted = sorted(feasible, key=lambda a: a["margin"]["net_margin_usd"], reverse=True)
