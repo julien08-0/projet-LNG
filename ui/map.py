@@ -27,13 +27,15 @@ from core.pnl        import enrich_assignments_with_pnl
 from core.spot       import simulate_spot_market
 from core.routing    import build_route
 from core.physics    import calculate_boiloff, calculate_heel_remaining
-from config          import BOILOFF_RATE, SPOT_HORIZON_DAYS
+from config          import BOILOFF_RATE, SPOT_HORIZON_DAYS, SIM_START_DATE
 from ui.fleet_state  import get_fleet
 from ui.theme        import (inject_theme, badge_html, PAGE_BG, CHART_BG, VESSEL_PALETTE,
                               TERMINAL_LOAD_COLOR, TERMINAL_DISCHARGE_COLOR,
                               TEXT_PRIMARY, TEXT_MUTED, BORDER, MAP_LAND_COLOR, MAP_OCEAN_COLOR,
                               MAP_COAST_COLOR, MAP_COUNTRY_COLOR,
                               hero_metric, STATUS_GOOD, STATUS_CRITICAL)
+
+SIM_START = datetime.fromisoformat(SIM_START_DATE)
 
 LAST_DAY = SPOT_HORIZON_DAYS - 1   # slider is 0-indexed (Day 0 = sim start)
 
@@ -333,7 +335,7 @@ def build_day_data(current_voyages, terminals, day, vessel_colors, closed_chokep
     if closed_chokepoints is None:
         closed_chokepoints = set()
 
-    sim_start       = datetime(2025, 3, 1)
+    sim_start       = SIM_START
     terminals_by_id = {t["id"]: t for t in terminals}
 
     # Pre-compute routes for all active voyages
@@ -503,7 +505,7 @@ def _contract_rows(day, enriched, unassigned, vessels, cargoes, terminals, close
     cargoes_by_id   = {c["id"]: c for c in cargoes}
     vessels_by_id   = {v["id"]: v for v in vessels}
     terminals_by_id = {t["id"]: t for t in terminals}
-    sim_start       = datetime(2025, 3, 1)
+    sim_start       = SIM_START
 
     rows = []
     for e in enriched:
@@ -623,7 +625,7 @@ def _render_spot_panel(day, spot_sim, vessels, terminals, cargoes_by_id, contrac
         st.info("No spot voyages dispatched this month.")
         return
 
-    rows = _spot_rows(day, spot_sim["decisions"], vessels, terminals, cargoes_by_id, contract_by_vessel, datetime(2025, 3, 1))
+    rows = _spot_rows(day, spot_sim["decisions"], vessels, terminals, cargoes_by_id, contract_by_vessel, SIM_START)
     df = pd.DataFrame(rows)
     st.dataframe(
         df,
@@ -730,7 +732,7 @@ def render_map():
         default=["Q-Max", "Q-Flex", "TFDE", "STEAM"],
     )
 
-    sim_start          = datetime(2025, 3, 1)
+    sim_start          = SIM_START
     cargoes_by_id      = {c["id"]: c for c in CARGOES}
     contract_by_vessel = {a["vessel_id"]: a for a in enriched if a["feasible"]}
     spot_by_vessel = {}

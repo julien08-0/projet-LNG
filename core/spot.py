@@ -18,6 +18,13 @@
 # market moves against it during transit. That's expected behavior, not a
 # bug: it's what "the future price is unknown" means in practice.
 #
+# Prices are REAL by default: the daily JKM / TTF / HH closes over the
+# simulation window (core/market.py, data/market_history.csv). The window
+# is in the past, so the arrival-day sell price is a real, already-known
+# close — the strategy is backtested against what the market actually did.
+# The synthetic random walk (generate_price_paths) is only a fallback for
+# when that history is unavailable.
+#
 # Buy side is treated as locked in at dispatch time (day D's regional
 # price) — a spot cargo nomination, not a forward guess. Only the sell
 # side carries decision-vs-outcome uncertainty, since it only resolves
@@ -32,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from datetime import datetime, timedelta
 
 from config import (
-    TERMINAL_PRICE_MARKER, FREIGHT_RATE_USD_PER_DAY,
+    TERMINAL_PRICE_MARKER, FREIGHT_RATE_USD_PER_DAY, SIM_START_DATE,
     LNG_ENERGY_DENSITY_MMBTU_PER_M3, PRICE_JKM, PRICE_TTF, PRICE_HH,
     SPOT_DAILY_VOLATILITY, SPOT_PRICE_SEED, SPOT_MIN_EXPECTED_MARGIN_USD,
     SPOT_MEAN_REVERSION_SPEED, SPOT_JKM_TTF_CORRELATION, SPOT_HORIZON_DAYS,
@@ -41,6 +48,7 @@ from config import (
 from core.routing import build_route
 from core.physics import calculate_boiloff, calculate_heel_requirement
 from core.constraints import check_draft_compatibility
+from core.market import get_price_paths
 
 PRICE_ANCHOR = {"JKM": PRICE_JKM, "TTF": PRICE_TTF, "HH": PRICE_HH}
 
@@ -165,8 +173,17 @@ def _contract_busy_window(cargo, vessel, discharge_terminal_id, terminals_by_id,
     return (discharge_end - sim_start).total_seconds() / 86400.0
 
 
-def _project_price(marker, today_price, days_ahead):
+def _project_price(marker, today_price, days_ahead, price_source="historical"):
     """
+    Real prices (price_source="historical"): the expected sell price is
+    simply today's known close. Each series is a front-month futures
+    price — the market's own consensus for where that price is heading —
+    and on real data there's no known "anchor" to revert to (the config.py
+    anchors are fallback guesses, not market information). Assuming a
+    reversion target would inject a view the trader doesn't actually have.
+
+    Synthetic prices (fallback): the paragraphs below apply.
+
     Best available estimate of a future price, given that the market is
     KNOWN to mean-revert (a real trader would price that in, not assume
     tomorrow looks like today forever). The center of the estimate decays
@@ -191,7 +208,7 @@ def _project_price(marker, today_price, days_ahead):
     carries whatever shock actually lands between now and arrival, which
     this function has no way to know in advance.
     """
-    if days_ahead <= 0:
+    if days_ahead <= 0 or price_source == "historical":
         return today_price
 
     anchor = PRICE_ANCHOR[marker]
@@ -215,7 +232,8 @@ def _project_price(marker, today_price, days_ahead):
 # one vessel, using only prices known on `day`.
 # ---------------------------------------------------------------------------
 
-def _evaluate_voyage(vessel, position, day, load_term, dis_term, price_paths, horizon_days):
+def _evaluate_voyage(vessel, position, day, load_term, dis_term, price_paths, horizon_days,
+                     price_source="historical"):
     if not check_draft_compatibility(vessel["vessel_class"], load_term["max_draft_m"])["compatible"]:
         return None
     if not check_draft_compatibility(vessel["vessel_class"], dis_term["max_draft_m"])["compatible"]:
@@ -263,7 +281,8 @@ def _evaluate_voyage(vessel, position, day, load_term, dis_term, price_paths, ho
     # Mean-reversion-adjusted estimate, not a flat "today's price holds" —
     # see _project_price. Still only an estimate: the shocks between now
     # and arrival are unknown, which is where realized margin can diverge.
-    expected_sell_price = _project_price(sell_marker, price_paths[sell_marker][day], arrival_day_int - day)
+    expected_sell_price = _project_price(sell_marker, price_paths[sell_marker][day], arrival_day_int - day,
+                                          price_source)
     expected_revenue_usd = volume_mmbtu * expected_sell_price
     expected_margin_usd = (expected_revenue_usd - net_bog_cost_usd
                             - transport_cost_usd - canal_toll_usd - buy_cost_usd)
@@ -305,19 +324,31 @@ def simulate_spot_market(vessels, terminals, cargoes, contract_assignments_enric
     for the fixed-contract fleet — used only to compute when each
     contract-committed vessel becomes free for spot trading.
 
+    Prices: real historical closes from core.market when they cover the
+    whole window (n_days + settlement buffer), else the synthetic random
+    walk seeded by `seed` — never a mix of the two.
+
     Returns:
       price_paths : {marker: [price_day0, ...]}, length n_days + buffer
+      price_dates : calendar date of each price_paths index
+      price_source: "historical" or "synthetic"
       decisions   : list of dispatched voyages, each with expected AND
                     realized margin, sorted by dispatch day
       summary     : aggregate totals (expected vs realized, win/loss count)
     """
-    sim_start = datetime(2025, 3, 1)
+    sim_start = datetime.fromisoformat(SIM_START_DATE)
     terminals_by_id = {t["id"]: t for t in terminals}
     cargoes_by_id   = {c["id"]: c for c in cargoes}
     loading_terminals   = [t for t in terminals if t["type"] == "loading"]
     discharge_terminals = [t for t in terminals if t["type"] == "discharge"]
 
-    price_paths = generate_price_paths(n_days + PRICE_PATH_BUFFER_DAYS, seed=seed)
+    n_price_days = n_days + PRICE_PATH_BUFFER_DAYS
+    real = get_price_paths(sim_start, n_price_days)
+    if real is not None:
+        price_paths, price_source = real["paths"], "historical"
+    else:
+        price_paths, price_source = generate_price_paths(n_price_days, seed=seed), "synthetic"
+    price_dates = [(sim_start + timedelta(days=i)).date() for i in range(n_price_days)]
 
     committed_by_vessel = {e["vessel_id"]: e for e in contract_assignments_enriched if e["feasible"]}
 
@@ -349,7 +380,7 @@ def simulate_spot_market(vessels, terminals, cargoes, contract_assignments_enric
             for load_term in loading_terminals:
                 for dis_term in discharge_terminals:
                     candidate = _evaluate_voyage(v, position[v["id"]], day, load_term, dis_term,
-                                                  price_paths, n_days + PRICE_PATH_BUFFER_DAYS)
+                                                  price_paths, n_price_days, price_source)
                     if candidate is None:
                         continue
                     if best is None or candidate["expected_margin_usd"] > best["expected_margin_usd"]:
@@ -428,7 +459,8 @@ def simulate_spot_market(vessels, terminals, cargoes, contract_assignments_enric
         "losses":               losses,
     }
 
-    return {"price_paths": price_paths, "decisions": decisions, "summary": summary}
+    return {"price_paths": price_paths, "price_dates": price_dates, "price_source": price_source,
+            "decisions": decisions, "summary": summary}
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +479,7 @@ if __name__ == "__main__":
     result = assign_cargoes(CARGOES, VESSELS, TERMINALS)
     enriched = enrich_assignments_with_pnl(result["assignments"], CARGOES, VESSELS, TERMINALS)
 
-    print("-- Price paths (first 10 days) --")
+    print("-- Synthetic fallback price paths (first 10 days) --")
     paths = generate_price_paths(SPOT_HORIZON_DAYS)
     for marker, prices in paths.items():
         print(f"  {marker:<4} {[round(p,2) for p in prices[:10]]}")
@@ -496,26 +528,31 @@ if __name__ == "__main__":
         "mean reversion should pull a displaced price back toward the anchor over time"
     print("  OK, drifted back toward the anchor instead of staying displaced")
 
-    print("\n-- No-lookahead invariant: a decision cannot see prices after `day` --")
+    print("\n-- No-lookahead invariant: a decision cannot see prices after `day` (real AND synthetic prices) --")
     test_day = 10
-    paths_clean = generate_price_paths(SPOT_HORIZON_DAYS, seed=1)
-    paths_corrupted = {m: list(p) for m, p in paths_clean.items()}
-    for marker in paths_corrupted:
-        for i in range(test_day + 1, len(paths_corrupted[marker])):
-            paths_corrupted[marker][i] = 999.0   # if this leaks into the decision, the assert below fails
-
+    horizon_t = SPOT_HORIZON_DAYS + PRICE_PATH_BUFFER_DAYS
+    real_window = get_price_paths(datetime.fromisoformat(SIM_START_DATE), horizon_t)
+    assert real_window is not None, "data/market_history.csv must cover the spot window"
     vessel_t    = VESSELS[0]
     load_term_t = next(t for t in TERMINALS if t["id"] == "SABINE-PASS")
     dis_term_t  = next(t for t in TERMINALS if t["id"] == "ZEEBRUGGE")
     position_t  = (vessel_t["current_lat"], vessel_t["current_lon"])
-    horizon_t   = SPOT_HORIZON_DAYS + PRICE_PATH_BUFFER_DAYS
 
-    result_clean     = _evaluate_voyage(vessel_t, position_t, test_day, load_term_t, dis_term_t, paths_clean, horizon_t)
-    result_corrupted = _evaluate_voyage(vessel_t, position_t, test_day, load_term_t, dis_term_t, paths_corrupted, horizon_t)
-    assert result_clean["expected_margin_usd"] == result_corrupted["expected_margin_usd"], \
-        "expected_margin_usd changed when future prices were corrupted -> the decision leaked a future price"
-    print(f"  OK, expected_margin_usd unchanged (${result_clean['expected_margin_usd']:,.0f}) "
-          f"even with every price after day {test_day} corrupted to $999")
+    for source, paths_clean in [("historical", real_window["paths"]),
+                                ("synthetic",  generate_price_paths(horizon_t, seed=1))]:
+        paths_corrupted = {m: list(p) for m, p in paths_clean.items()}
+        for marker in paths_corrupted:
+            for i in range(test_day + 1, len(paths_corrupted[marker])):
+                paths_corrupted[marker][i] = 999.0   # if this leaks into the decision, the assert below fails
+
+        result_clean     = _evaluate_voyage(vessel_t, position_t, test_day, load_term_t, dis_term_t,
+                                            paths_clean, horizon_t, source)
+        result_corrupted = _evaluate_voyage(vessel_t, position_t, test_day, load_term_t, dis_term_t,
+                                            paths_corrupted, horizon_t, source)
+        assert result_clean["expected_margin_usd"] == result_corrupted["expected_margin_usd"], \
+            f"[{source}] expected_margin_usd changed when future prices were corrupted -> look-ahead leak"
+        print(f"  OK [{source:<10}] expected_margin_usd unchanged (${result_clean['expected_margin_usd']:,.0f}) "
+              f"with every price after day {test_day} corrupted to $999")
 
     print("\n-- Usable volume by vessel --")
     for v in VESSELS:
@@ -530,6 +567,12 @@ if __name__ == "__main__":
 
     print(f"\n-- Spot simulation over {SPOT_HORIZON_DAYS} days (contracts fixed, spot fills the gaps) --")
     sim = simulate_spot_market(VESSELS, TERMINALS, CARGOES, enriched, n_days=SPOT_HORIZON_DAYS)
+    print(f"  price source: {sim['price_source']} ({sim['price_dates'][0]} -> {sim['price_dates'][SPOT_HORIZON_DAYS - 1]})")
+    assert sim["price_source"] == "historical", "spot simulation should run on real prices by default"
+    for d in sim["decisions"]:
+        # Dispatch sees the real close on the dispatch date; settlement uses the real close on the arrival date.
+        assert d["expected_sell_price_usd_mmbtu"] == sim["price_paths"][d["sell_marker"]][d["dispatch_day"]]
+        assert d["realized_sell_price_usd_mmbtu"] == round(sim["price_paths"][d["sell_marker"]][d["arrival_day"]], 3)
     for d in sim["decisions"]:
         print(f"  day {d['dispatch_day']:>2} {d['vessel_id']:<16} "
               f"{d['load_terminal_id']:<12}->{d['discharge_terminal_id']:<16} "

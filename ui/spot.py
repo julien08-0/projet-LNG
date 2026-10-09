@@ -26,11 +26,11 @@ MARKER_COLOR = {"JKM": VESSEL_PALETTE[2], "TTF": VESSEL_PALETTE[0], "HH": VESSEL
 N_DAYS = SPOT_HORIZON_DAYS   # same horizon as the Fleet Map's day slider — config.py, not a local guess
 
 
-def _price_chart(price_paths, n_days):
+def _price_chart(price_paths, price_dates, n_days):
     fig = go.Figure()
     for marker in ("JKM", "TTF", "HH"):
         fig.add_trace(go.Scatter(
-            x=list(range(n_days)), y=price_paths[marker][:n_days],
+            x=price_dates[:n_days], y=price_paths[marker][:n_days],
             mode="lines", name=marker,
             line=dict(color=MARKER_COLOR[marker], width=2),
         ))
@@ -39,13 +39,17 @@ def _price_chart(price_paths, n_days):
         font=dict(color=TEXT_MUTED),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
         margin=dict(l=10, r=10, t=30, b=10), height=320,
-        xaxis=dict(title="Day", gridcolor=BORDER),
+        xaxis=dict(title="Date", gridcolor=BORDER),
         yaxis=dict(title="$ / mmBtu", gridcolor=BORDER),
     )
     return fig
 
 
-def _summary_rows(decisions):
+def _date(price_dates, day):
+    return price_dates[day].isoformat() if day < len(price_dates) else f"day {day}"
+
+
+def _summary_rows(decisions, price_dates):
     """Compact blotter — the columns that answer 'did this trade work'.
     A voyage that hasn't arrived by the last simulated day (settled=False)
     has no known outcome yet — showing a GAIN/LOSS for it would claim a
@@ -57,20 +61,26 @@ def _summary_rows(decisions):
     # numeric value as the literal text "None" in this Streamlit version,
     # which is worse than what it's meant to fix.
     return [{
-        "Day":               d["dispatch_day"],
+        "Dispatched":        _date(price_dates, d["dispatch_day"]),
         "Vessel":            d["vessel_id"],
         "Route":             f"{d['load_terminal_id']} → {d['discharge_terminal_id']}",
-        "Volume (mmBtu)":    d["volume_mmbtu"],
+        "Sell: forecast → real": (
+            f"{d['sell_marker']} ${d['expected_sell_price_usd_mmbtu']:.2f} → "
+            + (f"${d['realized_sell_price_usd_mmbtu']:.2f} on {_date(price_dates, d['arrival_day'])}"
+               if d["settled"] else f"? (arrives {_date(price_dates, d['arrival_day'])})")),
         "Margin (expected)": d["expected_margin_usd"],
         "Margin (realized)": f"${d['realized_margin_usd']:,.0f}" if d["settled"] else "—",
+        "vs forecast":       (f"{'+' if d['realized_margin_usd'] >= d['expected_margin_usd'] else '−'}"
+                              f"${abs(d['realized_margin_usd'] - d['expected_margin_usd']):,.0f}"
+                              if d["settled"] else "—"),
         "Outcome":           d["outcome"].upper() if d["settled"] else "PENDING",
     } for d in decisions]
 
 
-def _detail_rows(decisions):
-    """Full blotter — prices, markers, arrival day. Behind an expander."""
+def _detail_rows(decisions, price_dates):
+    """Full blotter — prices, markers, arrival date. Behind an expander."""
     return [{
-        "Day":                   d["dispatch_day"],
+        "Dispatched":            _date(price_dates, d["dispatch_day"]),
         "Vessel":                d["vessel_id"],
         "Buy":                   f"{d['load_terminal_id']} ({d['buy_marker']})",
         "Sell":                  f"{d['discharge_terminal_id']} ({d['sell_marker']})",
@@ -81,7 +91,7 @@ def _detail_rows(decisions):
         "Margin (expected)":     d["expected_margin_usd"],
         "Margin (realized)":     f"${d['realized_margin_usd']:,.0f}" if d["settled"] else "—",
         "Outcome":               d["outcome"].upper() if d["settled"] else "PENDING",
-        "Arrival day":           d["arrival_day"],
+        "Arrival":               _date(price_dates, d["arrival_day"]),
     } for d in decisions]
 
 
@@ -89,10 +99,12 @@ def render_spot():
     inject_theme()
     st.title("Spot Trading")
     st.caption(
-        "Opportunistic buy/sell for vessels not committed to a fixed contract. "
-        "A dispatch decision can only use the price known on the day it's made — "
-        "the sell price is a forecast until the vessel actually arrives, weeks "
-        "later, and the market may have moved by then."
+        "Opportunistic buy/sell for vessels not committed to a fixed contract, "
+        "backtested on real market prices. Forecast rule (first approximation): "
+        "the sell price on arrival is assumed equal to the price known on the "
+        "dispatch day — no view on where the market goes. Each voyage then "
+        "settles at the REAL close of its arrival day; 'vs forecast' is what "
+        "the market move during transit cost or earned."
     )
 
     VESSELS = get_fleet()
@@ -133,7 +145,18 @@ def render_spot():
 
     st.divider()
     st.subheader("Regional spot prices")
-    st.plotly_chart(_price_chart(sim["price_paths"], N_DAYS), use_container_width=True)
+    if sim["price_source"] == "historical":
+        st.caption(
+            "Real daily closes (front-month futures: NYMEX JKM, ICE TTF converted "
+            "from EUR/MWh at the day's EUR/USD, NYMEX Henry Hub). Weekends and "
+            "holidays carry the previous close forward."
+        )
+    else:
+        st.warning(
+            "Real price history unavailable for this window (data/market_history.csv) — "
+            "showing the synthetic fallback price model instead."
+        )
+    st.plotly_chart(_price_chart(sim["price_paths"], sim["price_dates"], N_DAYS), use_container_width=True)
 
     st.divider()
     st.subheader("Trade log")
@@ -142,7 +165,7 @@ def render_spot():
         st.info("No vessel was both free and profitable enough to dispatch on the spot market this month.")
         return
 
-    summary_df = pd.DataFrame(_summary_rows(sim["decisions"]))
+    summary_df = pd.DataFrame(_summary_rows(sim["decisions"], sim["price_dates"]))
     st.dataframe(
         summary_df,
         use_container_width=True,
@@ -155,8 +178,8 @@ def render_spot():
         },
     )
 
-    with st.expander("Full trade detail (prices, markers, arrival day)"):
-        detail_df = pd.DataFrame(_detail_rows(sim["decisions"]))
+    with st.expander("Full trade detail (prices, markers, arrival date)"):
+        detail_df = pd.DataFrame(_detail_rows(sim["decisions"], sim["price_dates"]))
         st.dataframe(
             detail_df,
             use_container_width=True,

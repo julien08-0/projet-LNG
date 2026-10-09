@@ -63,22 +63,46 @@ BOG_WARMUP_PENALTY_MULTIPLIER = 1.40   # +40% BOG if tanks insufficiently cooled
 BOG_ANCHOR_RATE_FRACTION      = 0.50   # BOG rate at anchor vs underway
 
 # ---------------------------------------------------------------------------
-# Market prices (USD/mmBtu) — indicative Q1 2025
+# Simulation calendar
 # ---------------------------------------------------------------------------
 
-PRICE_TTF = 10.80   # Title Transfer Facility (European spot)
-PRICE_HH  =  2.40   # Henry Hub (US benchmark)
-PRICE_HFO = 12.00   # Heavy fuel oil equivalent (bunker saving calc)
-PRICE_BRENT = 78.00 # $/bbl — informational only, not consumed by core/pnl.py yet
+# Day 0 of every simulation (contracts, spot, Fleet Map). Deliberately in
+# the past: every price the simulation needs — including the sell price
+# on a voyage's arrival day — is a real, already-published market close.
+SIM_START_DATE = "2025-03-01"
 
-ASIAN_SPREAD_USD_MMBTU = 0.70   # JKM = TTF + spread (core/market.py)
-PRICE_JKM = PRICE_TTF + ASIAN_SPREAD_USD_MMBTU   # Japan/Korea Marker (Asian spot)
+# ---------------------------------------------------------------------------
+# Market prices — real historical closes (core/market.py)
+# ---------------------------------------------------------------------------
+
+# Daily closes, stored in data/market_history.csv (refresh with
+# `python core/market.py --refresh`). Front-month futures are used as the
+# spot proxy for each benchmark — the only free daily series available
+# for JKM/TTF (Platts / ICE spot assessments are paid feeds).
+MARKET_HISTORY_FILE = "data/market_history.csv"
+MARKET_HISTORY_TICKERS = {
+    "JKM":    "JKM=F",      # NYMEX JKM (Platts) LNG futures, USD/mmBtu
+    "TTF":    "TTF=F",      # ICE Dutch TTF futures, EUR/MWh -> converted to USD/mmBtu
+    "HH":     "NG=F",       # NYMEX Henry Hub futures, USD/mmBtu
+    "BRENT":  "BZ=F",       # ICE Brent futures, USD/bbl — informational only
+    "EURUSD": "EURUSD=X",   # used to convert TTF from EUR/MWh
+}
+MMBTU_PER_MWH = 3.412
+
+# Static fallback prices (USD/mmBtu), used ONLY if data/market_history.csv
+# is missing or doesn't cover the requested dates — roughly the real
+# market levels around SIM_START_DATE, so a fallback run stays plausible.
+PRICE_TTF = 13.30   # Title Transfer Facility (European spot)
+PRICE_HH  =  4.30   # Henry Hub (US benchmark)
+PRICE_HFO = 12.00   # Heavy fuel oil equivalent (bunker saving calc)
+PRICE_BRENT = 73.00 # $/bbl — informational only, not consumed by core/pnl.py yet
+PRICE_JKM = 14.00   # Japan/Korea Marker (Asian spot)
 
 # Static fallback FX rates (USD -> quote currency). Informational only —
 # nothing in core/pnl.py converts currency yet.
 FX_RATE_USD_TO = {
-    "EUR": 0.92,
-    "JPY": 149.00,
+    "EUR": 0.96,
+    "JPY": 150.00,
 }
 
 # ---------------------------------------------------------------------------
@@ -163,6 +187,11 @@ TERMINAL_PRICE_MARKER = {
 # not just the shortest.
 SPOT_HORIZON_DAYS = 90
 
+# --- Synthetic price model: FALLBACK ONLY ---
+# By default the spot simulation runs on real historical closes
+# (data/market_history.csv). The parameters below drive the synthetic
+# random walk used only when that history is unavailable for the window.
+#
 # Daily volatility of each regional benchmark, as a fraction of price
 # (e.g. 0.02 = 2%/day standard deviation of the daily log-return). Applied
 # as a bounded random walk seeded by SPOT_PRICE_SEED — same seed, same
@@ -172,18 +201,7 @@ SPOT_DAILY_VOLATILITY = {
     "TTF": 0.030,
     "HH":  0.050,   # HH is historically more volatile than the LNG spot markers
 }
-SPOT_PRICE_SEED = 2650   # picked because it produces both wins and a loss
-                          # over the 46-day horizon on the current fleet/cargo
-                          # data — demonstrates the risk this module exists to
-                          # show. The HH->JKM spread is structurally so wide
-                          # (cheap US feedgas vs. Asian LNG) that a realized
-                          # loss is rare even with realistic volatility — most
-                          # seeds land 5/5 wins with a smaller-than-expected
-                          # margin (the real risk this module is built to
-                          # surface), not a sign flip. Re-pick if the price
-                          # anchors, volatility, or mean-reversion speed above
-                          # ever change, since those change which seeds land
-                          # a loss.
+SPOT_PRICE_SEED = 2650
 
 # Mean reversion: commodity prices don't drift forever — new supply shows
 # up when prices run high, producers cut back when they run low, both pull
@@ -244,8 +262,9 @@ if __name__ == "__main__":
     for cls, draft in MAX_DRAFT_M.items():
         print(f"  {cls:<8} {draft}m")
 
-    print("\n-- Market prices --")
-    print(f"  JKM   : ${PRICE_JKM}/mmBtu  (= TTF + {ASIAN_SPREAD_USD_MMBTU} spread)")
+    print("\n-- Fallback market prices (real closes: data/market_history.csv) --")
+    print(f"  sim start : {SIM_START_DATE}")
+    print(f"  JKM   : ${PRICE_JKM}/mmBtu")
     print(f"  TTF   : ${PRICE_TTF}/mmBtu")
     print(f"  HH    : ${PRICE_HH}/mmBtu")
     print(f"  HFO   : ${PRICE_HFO}/mmBtu")

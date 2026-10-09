@@ -4,9 +4,10 @@
 #   - data.terminals (main project)  -> a train's site coordinates/id are
 #     physical reference data, not business logic; no reason to duplicate
 #     the terminal list a second time.
-#   - core.market.get_ttf_price (main project) -> one shared source of
-#     truth for the TTF price, same live/fallback contract the trading
-#     side already uses. Never imported the other way around.
+#   - core.market.get_market_snapshot (main project) -> one shared source
+#     of truth for the TTF price (real close at config.SIM_START_DATE,
+#     config.py fallback otherwise), same as the trading side. Never
+#     imported the other way around.
 
 import sys
 import os
@@ -18,7 +19,7 @@ import zlib
 from datetime import datetime
 
 from data.terminals import TERMINALS
-from core.market     import get_ttf_price
+from core.market     import get_market_snapshot
 
 from train_ops.config           import (
     FORECAST_HORIZON_DAYS, RELIABILITY_SEED,
@@ -48,7 +49,7 @@ def generate_price_path(anchor_price, horizon_days, seed=TRAIN_PRICE_SEED):
     the train side's own generator (see train_ops/config.py), separate
     from core.spot's, so this package never has to import trading-side
     internals to know what tomorrow's price might be. Anchored on today's
-    real snapshot (core.market.get_ttf_price, live or fallback) rather
+    real snapshot (core.market.get_market_snapshot) rather
     than a second hardcoded constant, and reverts back toward that same
     anchor over the horizon — same Ornstein-Uhlenbeck-in-log-space idea as
     core.spot's price paths, independently seeded.
@@ -128,7 +129,7 @@ def calculate_availability(days):
     return 1.0 - down_days / len(days)
 
 
-def run_fleet_forecast(trains, horizon_days=FORECAST_HORIZON_DAYS, use_live_weather=True, use_live_price=False):
+def run_fleet_forecast(trains, horizon_days=FORECAST_HORIZON_DAYS, use_live_weather=True):
     """
     Forecast for every train in `trains` (normally train_ops.data.trains.TRAINS),
     sharing one day-by-day price path (anchored on one TTF snapshot fetched
@@ -137,7 +138,7 @@ def run_fleet_forecast(trains, horizon_days=FORECAST_HORIZON_DAYS, use_live_weat
     market snapshot per batch instead of re-pricing per candidate.
     """
     start_date = datetime.now()
-    price = get_ttf_price(use_live_price)
+    price = get_market_snapshot()["TTF"]
     price_path = generate_price_path(price["price_usd_mmbtu"], horizon_days)
 
     by_train = {}

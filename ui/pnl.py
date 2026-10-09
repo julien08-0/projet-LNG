@@ -17,6 +17,7 @@ import plotly.graph_objects as go
 from data.vessels    import VESSELS
 from data.terminals  import TERMINALS
 from data.cargoes    import CARGOES
+from config          import SIM_START_DATE
 from core.optimizer  import assign_cargoes
 from core.pnl        import enrich_assignments_with_pnl, format_decision_text
 from ui.alerts       import detect_alerts, render_alerts_section
@@ -134,6 +135,16 @@ def _detail_row(cargo, a):
         f"{a['discharge_terminal']}</span></div>",
         unsafe_allow_html=True,
     )
+    m = a["margin"]
+    if m["realized_net_margin_usd"] is not None:
+        delta = m["realized_net_margin_usd"] - m["net_margin_usd"]
+        st.markdown(
+            f"<div style='font-size:0.78rem;color:{TEXT_MUTED};margin-bottom:2px;'>"
+            f"{m['price_marker']} decided @ ${m['price_usd_mmbtu']:.2f} → arrival {m['arrival_date']} "
+            f"real @ ${m['realized_price_usd_mmbtu']:.2f} · realized {_fmt_usd(m['realized_net_margin_usd'])} "
+            f"<span style='color:{STATUS_GOOD if delta >= 0 else STATUS_CRITICAL};'>({'+' if delta >= 0 else '−'}{_fmt_usd(abs(delta))})</span></div>",
+            unsafe_allow_html=True,
+        )
     if len(a["candidates"]) > 1:
         with st.expander(f"{a['cargo_id']}: compare {len(a['candidates'])} candidate destinations"):
             st.dataframe(candidates_to_dataframe(a["candidates"]), use_container_width=True, hide_index=True)
@@ -156,8 +167,23 @@ def render_pnl():
     infeasible = [a for a in enriched if not a["feasible"]]
     total_margin = sum(a["margin"]["net_margin_usd"] for a in feasible)
 
-    hero_metric("Total fleet net margin", f"${total_margin/1e6:,.1f}M",
+    # Decided on the real closes known at sim start; settled at the real
+    # close of each cargo's arrival date (core/pnl.py).
+    settled = [a for a in feasible if a["margin"]["realized_net_margin_usd"] is not None]
+    total_realized = sum(a["margin"]["realized_net_margin_usd"] for a in settled)
+    total_decided  = sum(a["margin"]["net_margin_usd"] for a in settled)
+    sublabel = (f"Realized at real arrival-day prices: ${total_realized/1e6:,.1f}M · "
+                f"Surprise: ${(total_realized - total_decided)/1e6:+,.1f}M"
+                if settled else None)
+
+    hero_metric("Total fleet net margin (at decision)", f"${total_margin/1e6:,.1f}M",
+                sublabel=sublabel,
                 accent=STATUS_GOOD if total_margin >= 0 else STATUS_CRITICAL)
+    st.caption(
+        f"Destinations are chosen on the real market closes known at the start of the "
+        f"simulation ({SIM_START_DATE}); each cargo is then valued at the real close of "
+        f"its arrival date. The gap is market risk taken during transit."
+    )
 
     feasible_sorted = sorted(feasible, key=lambda a: a["margin"]["net_margin_usd"], reverse=True)
     st.plotly_chart(_margin_chart(feasible_sorted), use_container_width=True)

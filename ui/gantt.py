@@ -24,8 +24,10 @@ from datetime import datetime, timedelta
 
 from core.routing    import build_route
 from core.physics    import calculate_eta
-from config          import SPOT_HORIZON_DAYS
+from config          import SPOT_HORIZON_DAYS, SIM_START_DATE
 from ui.theme        import PAGE_BG, TEXT_MUTED, BORDER, ACCENT, STATUS_GOOD, STATUS_WARNING, STATUS_CRITICAL
+
+SIM_START = datetime.fromisoformat(SIM_START_DATE)
 
 
 def build_gantt_data(enriched_assignments, cargoes, vessels, terminals):
@@ -96,7 +98,7 @@ def render_gantt_chart(enriched, cargoes, vessels, terminals):
             name=bar["cargo"],
             x=[(bar["loading_end"] - bar["loading_start"]).total_seconds() / 86400],
             y=[bar["vessel"]],
-            base=[(bar["loading_start"] - datetime(2025, 3, 1)).total_seconds() / 86400],
+            base=[(bar["loading_start"] - SIM_START).total_seconds() / 86400],
             orientation="h",
             marker=dict(color=ACCENT, opacity=0.75, line=dict(width=0)),
             hovertemplate=(
@@ -112,7 +114,7 @@ def render_gantt_chart(enriched, cargoes, vessels, terminals):
             name=bar["cargo"],
             x=[(bar["discharge_end"] - bar["loading_end"]).total_seconds() / 86400],
             y=[bar["vessel"]],
-            base=[(bar["loading_end"] - datetime(2025, 3, 1)).total_seconds() / 86400],
+            base=[(bar["loading_end"] - SIM_START).total_seconds() / 86400],
             orientation="h",
             marker=dict(color=color_map[bar["color"]], opacity=0.9, line=dict(width=0)),
             hovertemplate=(

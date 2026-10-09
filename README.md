@@ -2,7 +2,7 @@
 
 An LNG shipping & trading desk simulator: it manages a small fleet of LNG carriers end to end — which vessel loads which cargo, where it sails, and where it discharges — and answers the question every scheduling/optimization desk is built around: **given a cargo and a fleet, what is the most profitable decision, and why?**
 
-Under the hood it's an optimization engine (MILP) sitting on top of a physical and market model — boil-off, laycans, routing, chokepoints, freight/canal costs, live-ish market prices — surfaced through an interactive Streamlit dashboard so every decision can be inspected and explained, not just computed.
+Under the hood it's an optimization engine (MILP) sitting on top of a physical and market model — boil-off, laycans, routing, chokepoints, freight/canal costs, real historical market prices (JKM, TTF, Henry Hub) — surfaced through an interactive Streamlit dashboard so every decision can be inspected and explained, not just computed.
 
 **Live demo:** [project-lng.streamlit.app](https://project-lng.streamlit.app/)
 
@@ -13,12 +13,13 @@ This is the core of the project — everything else (map, KPIs, tables) is a win
 - **Vessel ↔ cargo assignment** — a MILP (PuLP/CBC) chooses which vessel loads which cargo, maximizing total fleet net margin, subject to hard constraints: cargo capacity, draft at both load and discharge terminals, laycan compliance, and *reachability* (can the vessel actually reach the loading terminal before laycan end, given the real routed ballast distance — not straight-line distance). Infeasible pairs are pruned before the solver ever sees them.
 - **Destination optimization** — for cargoes without a fixed discharge terminal (flexible DES), every candidate destination is priced out: revenue at that market minus transport, boil-off loss, canal tolls, and demurrage risk, using `core/pnl.py`. The engine picks the max-net-margin destination and prints the reasoning in plain text (`format_decision_text`), so every routing choice is auditable, not a black box.
 - **Routing & rerouting** — routes are computed dynamically (great-circle + real waypoints), not looked up from a static table. Closing a chokepoint (Suez, Hormuz, Panama, ...) forces the router to re-derive the alternate path (e.g. Cape of Good Hope, Cape Horn) and re-price every affected voyage live.
-- **Spot trading** — each day, every idle vessel is evaluated against all loading×discharge combinations across three regional markets (JKM/TTF/Henry Hub, mean-reverting and partially correlated); it's dispatched to the most profitable route only if expected margin clears a minimum threshold — with expected vs. realized P&L tracked separately, so a trade that looked good on paper can still land as a loss once the market moves.
+- **Spot trading (backtested on real prices)** — each day, every idle vessel is evaluated against all loading×discharge combinations across three regional markets (JKM/TTF/Henry Hub), using **only the real close known that day**; it's dispatched to the most profitable route only if expected margin clears a minimum threshold. Each voyage then settles at the **real close of its arrival day**, so expected vs. realized P&L is what the market actually did — e.g. cargoes bought in March 2025 on a ~13.7 $ JKM landed in late April at ~11.3 $.
+- **Contracts: decision vs. outcome** — destinations are chosen on the real closes known at simulation start; each cargo is also valued at the real close of its arrival date, showing the market risk taken during transit.
 - **Disruption impact** — vessel delay, terminal outage, or chokepoint closure scenarios are run against the same optimizer to produce a baseline-vs-disrupted dollar delta, not just a qualitative "this is bad."
 
 ## Technical data
 
-- **Prices** — TTF (Europe) and JKM (Asia, = TTF + spread) as market anchors, Henry Hub for US cargoes (converted to a delivered cost via indexation + liquefaction fee, since HH is raw feedgas not LNG), plus freight (charter rate × voyage days), canal tolls, and demurrage — all by vessel class, all in `config.py`.
+- **Prices** — real daily closes for JKM (NYMEX JKM futures), TTF (ICE TTF futures, converted from €/MWh at that day's EUR/USD) and Henry Hub (NYMEX), front month used as the spot proxy, stored in `data/market_history.csv`. The simulation window (from `SIM_START_DATE`, 2025-03-01) is in the past, so every settlement price is a real, published close; weekends/holidays carry the previous close forward, never a later one. HH cargoes are converted to a delivered cost via indexation + liquefaction fee (HH is raw feedgas, not LNG). Freight (charter rate × voyage days), canal tolls and demurrage are by vessel class, in `config.py`.
 - **Boil-off** — LNG evaporates in transit; the tool models this loss (exponential decay) and nets it out of the cargo volume and the margin calculation.
 - **Heel** — a minimum volume that must always stay in the tank (never delivered), to keep it cold enough for the next load.
 - **Fleet** — 4 vessel classes (Q-Max, Q-Flex, TFDE, STEAM), each with its own capacity, speed, fuel consumption, boil-off rate, and draft.
@@ -56,7 +57,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-By default, all market prices (JKM, TTF, Henry Hub, Brent, FX) fall back to static values in `config.py`, so the app runs fully offline and deterministically. Live sources (Brent via yfinance, FX via frankfurter.app, Henry Hub via the EIA API) are optional — see `CONTEXT.md` for details.
+Market prices are read from `data/market_history.csv` (committed), so the app runs offline and deterministically. To re-download them (e.g. after changing `SIM_START_DATE`), run `python core/market.py --refresh` — it pulls daily closes from Yahoo Finance's public chart endpoint (no API key). If the history doesn't cover the simulation window, the spot module falls back to its synthetic price model and the Spot page says so.
 
 ## Project context
 

@@ -3,12 +3,15 @@
 # packages (e.g. folium/streamlit-folium are NOT imported anywhere in the
 # current code and are intentionally omitted, despite being mentioned in
 # CONTEXT.md).
-streamlit>=1.58.0
-plotly>=6.8.0
-pandas>=2.0.0
-pulp>=2.7.0
-requests>=2.31.0
+#
+# Pinned to the exact versions the app is tested with locally: with open
+# ranges (>=), Streamlit Cloud installs the newest release on each deploy —
+# PuLP 4.0 broke pulp.LpVariable(..., cat="Binary") that way.
+streamlit==1.58.0
+plotly==6.8.0
+pandas==3.0.3
+pulp==3.3.2
+requests==2.34.2
 
-# Optional, NOT required at startup — only used if core/market.py's
-# get_brent_price(use_live=True) is explicitly called (default is False).
-# Install manually if you need live Brent pricing: pip install yfinance
+# Market history (data/market_history.csv) is downloaded with plain
+# `requests` (python core/market.py --refresh) — no yfinance needed.

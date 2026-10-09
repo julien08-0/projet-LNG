@@ -21,7 +21,7 @@ from config import TERMINAL_PRICE_MARKER, FREIGHT_RATE_USD_PER_DAY, DEMURRAGE_RA
 from core.routing import build_route
 from core.physics import calculate_eta, calculate_boiloff, calculate_demurrage
 from core.constraints import check_draft_compatibility, check_laycan_compliance
-from core.market import get_market_snapshot
+from core.market import get_market_snapshot, get_price_on
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +108,21 @@ def calculate_cargo_margin(cargo, vessel, loading_terminal, destination_terminal
 
     net_margin_usd = revenue_usd - net_bog_cost_usd - transport_cost_usd - canal_toll_usd - demurrage_usd
 
+    # Decision vs outcome: the destination is chosen on the snapshot price
+    # (known at decision time), but the cargo is actually sold at the REAL
+    # close on its arrival date. Only revenue and BOG (valued at the sell
+    # price) are re-priced; every other cost is price-independent. None
+    # when the price history doesn't cover the arrival date.
+    realized = get_price_on(marker, eta["eta_iso"])
+    if realized is not None:
+        realized_price = realized["price"]
+        realized_net_bog_cost_usd = bog["gross_bog_mmbtu"] * realized_price - bog["bunker_saving_usd"]
+        realized_net_margin_usd = round(
+            cargo["volume_mmbtu"] * realized_price - realized_net_bog_cost_usd
+            - transport_cost_usd - canal_toll_usd - demurrage_usd, 2)
+    else:
+        realized_price = realized_net_margin_usd = None
+
     return {
         "feasible":           True,
         "destination_id":     destination_terminal["id"],
@@ -123,6 +138,9 @@ def calculate_cargo_margin(cargo, vessel, loading_terminal, destination_terminal
         "canal_toll_usd":     round(canal_toll_usd, 2),
         "demurrage_usd":      round(demurrage_usd, 2),
         "net_margin_usd":     round(net_margin_usd, 2),
+        "arrival_date":       eta["eta_iso"][:10],
+        "realized_price_usd_mmbtu": realized_price,
+        "realized_net_margin_usd":  realized_net_margin_usd,
     }
 
 
@@ -283,5 +301,16 @@ if __name__ == "__main__":
             print(f"  {e['cargo_id']:<10} -> {e['vessel_id']:<16} -> NO FEASIBLE DESTINATION")
 
     print(f"\n  Total fleet net margin: ${total_margin:,.0f}")
+
+    print("\n-- Decision price (known at sim start) vs real close on arrival --")
+    for e in enriched:
+        if not e["feasible"]:
+            continue
+        m = e["margin"]
+        assert m["realized_price_usd_mmbtu"] is not None, f"{e['cargo_id']}: arrival {m['arrival_date']} not covered"
+        assert m["realized_price_usd_mmbtu"] == get_price_on(m["price_marker"], m["arrival_date"])["price"]
+        print(f"  {e['cargo_id']:<10} {m['price_marker']} decided @ ${m['price_usd_mmbtu']:.2f} -> "
+              f"arrival {m['arrival_date']} real @ ${m['realized_price_usd_mmbtu']:.2f}  "
+              f"margin ${m['net_margin_usd']:,.0f} -> realized ${m['realized_net_margin_usd']:,.0f}")
 
     print("\nOK")
