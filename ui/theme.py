@@ -11,6 +11,7 @@ TEXT_PRIMARY = "#e8e8ec"
 TEXT_MUTED   = "#8a8d99"
 
 ACCENT = "#3987e5"
+SPOT_COLOR = "#c98500"   # spot trades (contract voyages use ACCENT); VESSEL_PALETTE slot 4, CVD-separated from slot 1
 
 VESSEL_PALETTE = [
     "#3987e5", "#d95926", "#199e70", "#c98500",
@@ -33,11 +34,14 @@ MAP_COUNTRY_COLOR = SURFACE_ALT
 
 
 def hero_metric(label, value, sublabel=None, accent=None,
-                 label_size="0.8rem", label_weight=400, label_color=None, label_uppercase=True):
+                 label_size="0.8rem", label_weight=400, label_color=None, label_uppercase=True, help=None):
     """
     The one number that matters most on a page — call at most once per page,
     near the top. Deliberately bigger and more isolated than st.metric() or
     badge_html(), so it's the first thing read, before any table or chart.
+
+    help adds a hover tooltip (circled "?") after the label, for a definition
+    that would otherwise clutter the page.
 
     label_size/label_weight/label_color/label_uppercase let a caller promote
     the small kicker label into a bigger, bolder page subtitle (e.g. the
@@ -51,10 +55,16 @@ def hero_metric(label, value, sublabel=None, accent=None,
     letter_spacing = "0.06em" if label_uppercase else "normal"
     sub_html = (f"<div style='color:{TEXT_MUTED};font-size:0.85rem;margin-top:6px;'>{sublabel}</div>"
                 if sublabel else "")
+    help_html = ""
+    if help:   # hover tooltip: a small circled "?" after the label
+        import html
+        help_html = (f" <span title='{html.escape(help, quote=True)}' style='cursor:help;display:inline-block;"
+                     f"width:1.05em;height:1.05em;line-height:1.05em;border:1px solid {TEXT_MUTED};border-radius:50%;"
+                     f"font-size:0.75em;text-transform:none;letter-spacing:0;vertical-align:middle;'>?</span>")
     st.markdown(
         f"<div style='text-align:center;padding:20px 12px 22px;'>"
         f"<div style='color:{lbl_color};font-size:{label_size};font-weight:{label_weight};"
-        f"text-transform:{text_transform};letter-spacing:{letter_spacing};margin-bottom:8px;'>{label}</div>"
+        f"text-transform:{text_transform};letter-spacing:{letter_spacing};margin-bottom:8px;'>{label}{help_html}</div>"
         f"<div style='color:{color};font-size:2.7rem;font-weight:750;line-height:1.1;'>{value}</div>"
         f"{sub_html}"
         f"</div>",
@@ -145,3 +155,41 @@ def inject_theme():
     }}
     </style>
     """, unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# Chart conventions — every chart in the app uses these, so an index keeps
+# its color from page to page. Blue/orange pass the colorblind checks
+# against CHART_BG (OKLab ΔE ≥ 26 under deutan/protan/tritan simulation,
+# contrast ≥ 4.6:1); a third series is drawn neutral and dashed rather than
+# adding a hue that fails them (blue/green collapses under tritanopia).
+# ---------------------------------------------------------------------------
+
+INDEX_COLOR = {"TTF": "#3987e5", "JKM": "#d95926", "HH": TEXT_MUTED, "BRENT": TEXT_MUTED}
+LONG_COLOR, SHORT_COLOR = "#3987e5", "#d95926"      # diverging poles: long / short
+GRID_COLOR = "#24252c"
+
+
+def chart_layout(fig, height=320, y_title=None, x_title=None, legend=True):
+    """Recessive axes and grid, legend in one row above the plot."""
+    fig.update_layout(
+        paper_bgcolor=PAGE_BG, plot_bgcolor=CHART_BG, font=dict(color=TEXT_MUTED, size=12),
+        height=height, margin=dict(l=70, r=20, t=40 if legend else 16, b=50),
+        showlegend=legend, legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, bgcolor="rgba(0,0,0,0)"),
+        hoverlabel=dict(bgcolor=SURFACE_ALT, bordercolor=BORDER, font=dict(color=TEXT_PRIMARY)),
+        xaxis=dict(title=x_title, gridcolor=GRID_COLOR, zerolinecolor=BORDER, linecolor=BORDER, automargin=True),
+        yaxis=dict(title=y_title, gridcolor=GRID_COLOR, zerolinecolor=BORDER, linecolor=BORDER, automargin=True),
+    )
+    return fig
+
+
+def fmt_musd(value, signed=False, decimals=1):
+    """$12.3M / −$0.4M — the one money format used across the app."""
+    if value is None:
+        return "—"
+    sign = ("+" if value >= 0 else "−") if signed else ("−" if value < 0 else "")
+    return f"{sign}${abs(value) / 1e6:,.{decimals}f}M"
+
+
+def fmt_price(value):
+    return "—" if value is None else f"${value:,.2f}"

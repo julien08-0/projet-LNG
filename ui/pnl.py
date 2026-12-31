@@ -1,10 +1,14 @@
 # ui/pnl.py
-# P&L & KPIs page: economic destination decisions per cargo, schedule, and
-# global fleet performance metrics — all built from the same assignments so
-# every figure on the page agrees with every other.
-# The bar chart carries the hierarchy (which cargo makes the most money,
-# at a glance, by bar length) — the rows below are detail, not a second
-# attempt at the same comparison.
+# Contract book: which vessel lifts which cargo, where it goes, and what it
+# makes — priced on the forward curve known on the decision date, then
+# compared with what the market actually did (backtest).
+#
+# P&L = sales - purchases - shipping. It is then explained (not a second
+# result: the two parts add up to the P&L), the way a trading house does:
+#   bought below market = (market FOB - contract purchase price) x volume
+#       what the long-term SPA is worth versus buying the same cargo FOB today
+#   sold vs market      = the rest: what the sale and the voyage add or lose
+#       versus reselling FOB at the market (a committed sale below market...).
 
 import sys
 import os
@@ -14,245 +18,156 @@ import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 
-from data.vessels    import VESSELS
-from data.terminals  import TERMINALS
-from data.cargoes    import CARGOES
-from config          import SIM_START_DATE
-from core.optimizer  import assign_cargoes
-from core.pnl        import enrich_assignments_with_pnl, format_decision_text
-from ui.alerts       import detect_alerts, render_alerts_section
-from ui.gantt        import render_gantt_chart
-from ui.fleet_state  import get_fleet
-from ui.theme        import (inject_theme, hero_metric, compact_metric, badge_html,
-                              PAGE_BG, CHART_BG, BORDER, TEXT_PRIMARY, TEXT_MUTED,
-                              STATUS_GOOD, STATUS_CRITICAL, VESSEL_PALETTE, TERMINAL_LOAD_COLOR)
+from config import SIM_START_DATE
+from data.cargoes   import CARGOES
+from data.terminals import TERMINALS
+from core.optionality import destination_option
+from ui.book   import contract_book, spot_book, vessel_jobs
+from ui.alerts import detect_alerts, render_alerts_section
+from ui.gantt  import render_gantt_chart
+from ui.fleet_state import get_fleet
+from ui.theme import inject_theme, hero_metric, compact_metric, chart_layout, fmt_musd, LONG_COLOR, SHORT_COLOR, TEXT_PRIMARY
+
+CARGOES_BY_ID = {c["id"]: c for c in CARGOES}
 
 
-def compute_kpis(enriched_assignments, cargoes, vessels):
-    """
-    Aggregate fleet-level KPIs from assignments already enriched with P&L
-    (core/pnl.py) — BOG/margin figures are reused as-is, not recomputed,
-    so this page always agrees with the P&L page for the same fleet.
-    """
-    assigned_vessel_ids = {a["vessel_id"] for a in enriched_assignments}
-    feasible             = [a for a in enriched_assignments if a["feasible"]]
-    feasible_cargo_ids   = {a["cargo_id"] for a in feasible}
-
-    total_volume      = sum(c["volume_mmbtu"] for c in cargoes if c["id"] in feasible_cargo_ids)
-
-    total_bog_mmbtu   = sum(a["margin"]["gross_bog_mmbtu"]   for a in feasible)
-    total_bog_usd     = sum(a["margin"]["bog_cost_usd"]      for a in feasible)
-    total_bunker_usd  = sum(a["margin"]["bunker_saving_usd"] for a in feasible)
-    total_net_margin  = sum(a["margin"]["net_margin_usd"]    for a in feasible)
-
-    return {
-        # Two different denominators on purpose: a vessel is "deployed" once
-        # it's working a cargo; a cargo is "covered" once a vessel is working
-        # it. With more cargoes than vessels, 100% vessel deployment can
-        # still leave a cargo uncovered — that's not a contradiction, see
-        # the caption in render_pnl().
-        "vessels_deployed":        len(assigned_vessel_ids),
-        "vessels_total":           len(vessels),
-        "cargoes_covered":         len(feasible_cargo_ids),
-        "cargoes_total":           len(cargoes),
-        "total_volume_mmbtu":      round(total_volume, 0),
-        "total_bog_mmbtu":         round(total_bog_mmbtu, 0),
-        "total_bog_usd":           round(total_bog_usd, 0),
-        "total_bunker_saving_usd": round(total_bunker_usd, 0),
-        "total_net_margin_usd":    round(total_net_margin, 0),
-        "unassigned_count":        len(cargoes) - len(feasible_cargo_ids),
-    }
+@st.cache_data(show_spinner="Pricing the destination options…")
+def _options(vessels):
+    _, enriched = contract_book(vessels)
+    out = []
+    for e in enriched:
+        if e["feasible"]:
+            opt = destination_option(e, CARGOES_BY_ID[e["cargo_id"]])
+            if opt:
+                out.append(opt)
+    return out
 
 
-def _fmt_mmbtu(value):
-    """Rounded, abbreviated volume — short enough to never wrap onto a
-    neighboring compact_metric column."""
-    if abs(value) >= 1e6:
-        return f"{value/1e6:,.1f}M mmBtu"
-    return f"{value/1e3:,.1f}K mmBtu"
+def _margin_chart(feasible):
+    order = sorted(feasible, key=lambda e: e["margin"]["net_margin_usd"])
+    ids = [e["cargo_id"] for e in order]
+    fig = go.Figure()
+    for name, key, color in (("Bought below market", "supply_value_usd", LONG_COLOR),
+                             ("Sold vs market", "trading_margin_usd", SHORT_COLOR)):
+        fig.add_trace(go.Bar(
+            y=ids, x=[e["margin"][key] / 1e6 for e in order], orientation="h", name=name,
+            marker=dict(color=color, line=dict(color="#0d0d0d", width=2)),
+            hovertemplate=f"<b>%{{y}}</b><br>{name}: %{{x:+.2f}} $M<extra></extra>"))
+    fig.add_trace(go.Scatter(
+        y=ids, x=[e["margin"]["net_margin_usd"] / 1e6 for e in order], mode="markers", name="P&L",
+        marker=dict(symbol="line-ns", size=18, line=dict(width=3, color=TEXT_PRIMARY)),
+        hovertemplate="<b>%{y}</b><br>P&L: %{x:.2f} $M<extra></extra>"))
+    chart_layout(fig, height=80 + 52 * len(ids), x_title="$M at decision")
+    fig.update_layout(barmode="relative", bargap=0.35)
+    st.plotly_chart(fig, width="stretch")
 
 
-def _fmt_usd(value):
-    """Rounded, abbreviated dollar amount — same M/K convention as the
-    hero metrics elsewhere on this page."""
-    if abs(value) >= 1e6:
-        return f"${value/1e6:,.1f}M"
-    return f"${value/1e3:,.1f}K"
+def _musd(v):
+    return None if v is None else round(v / 1e6, 2)
 
 
-def candidates_to_dataframe(candidates):
+def _px(v):
+    return None if v is None else round(v, 2)
+
+
+def _cargo_detail(e):
+    m, p = e["margin"], e["margin"]["plan"]
+    names = {t["id"]: t["name"] for t in TERMINALS}
+    st.markdown(f"**{names[p['load_terminal_id']]} → {names[m['destination_id']]}** via {m['via']} · "
+                f"loads {p['load_start']:%d %b} · arrives {p['arrival']:%d %b} "
+                f"({p['laden_sea_days']:.0f} days at sea)")
+
+    st.dataframe(pd.DataFrame([
+        {"": "Sale", "Formula": m["sale_formula"],
+         "Expected $/mmBtu": round(m["sale_price"], 2), "Realized $/mmBtu": _px(m["sale_price_realized"])},
+        {"": "Purchase", "Formula": m["purchase_formula"],
+         "Expected $/mmBtu": round(m["purchase_price"], 2), "Realized $/mmBtu": _px(m["purchase_price_realized"])},
+    ]), hide_index=True, width="stretch")
+
+    def real(price, volume):
+        return None if price is None else price * volume
+    sales_real = real(m["sale_price_realized"], m["volume_delivered"])
+    purchase_real = real(m["purchase_price_realized"], m["volume_loaded"])
+    costs = [("Ship hire", m["hire_usd"]), ("Fuel", m["fuel_usd"]), ("Canals", m["canal_usd"]),
+             ("Port calls", m["port_usd"])]
+    rows = [("Sales", m["revenue_usd"], sales_real), ("Purchase", -m["purchase_cost_usd"],
+            None if purchase_real is None else -purchase_real)]
+    rows += [(k, -v, -v) for k, v in costs]
+    rows += [("P&L", m["net_margin_usd"], m["realized_net_margin_usd"])]
+    st.dataframe(pd.DataFrame([{"": k, "Expected $M": _musd(a), "Realized $M": _musd(b)} for k, a, b in rows]),
+                 hide_index=True, width="stretch")
+    st.markdown(f"Boil-off lost: {m['boiloff_mmbtu']:,.0f} mmBtu "
+                f"({m['boiloff_mmbtu'] / m['volume_loaded']:.1%} of the cargo)")
+
+    cands = e.get("candidates") or []
+    if len(cands) > 1:
+        st.markdown("**Destinations compared**")
+        st.dataframe(pd.DataFrame([{
+            "Destination": names.get(c["destination_id"], c["destination_id"]), "Route": c["via"],
+            "Expected $M": _musd(c["net_margin_usd"]), "Realized $M": _musd(c["realized_net_margin_usd"]),
+        } for c in cands]), hide_index=True, width="stretch")
+
+
+def _options_section(options):
+    st.subheader("Destination optionality")
     rows = []
-    for c in candidates:
+    for o in options:
         rows.append({
-            "Destination":    c["destination_id"],
-            "Sale index":     c["price_marker"],
-            "Sale $/mmBtu":   round(c["price_usd_mmbtu"], 2),
-            "Revenue $":      round(c["revenue_usd"]),
-            "Purchase $":     round(c["purchase_cost_usd"]),
-            "Net BOG cost $": round(c["net_bog_cost_usd"]),
-            "Transport $":    round(c["transport_cost_usd"]),
-            "Canal toll $":   round(c["canal_toll_usd"]),
-            "Demurrage $":    round(c["demurrage_usd"]),
-            "Net margin $":   round(c["net_margin_usd"]),
+            "Cargo": o["cargo_id"], "Decide by": o["deadline"].strftime("%d %b"),
+            "Chosen today": o["chosen_today"],
+            "Intrinsic $M": round(o["intrinsic_usd"] / 1e6, 2),
+            "Option value $M": round(o["option_usd"] / 1e6, 2),
+            "Time value $M": round(o["time_value_usd"] / 1e6, 2),
+            "Best ex post": o["ex_post_best"],
+            "Ex-post regret $M": None if o["ex_post_gain_usd"] is None else round(o["ex_post_gain_usd"] / 1e6, 2),
         })
-    return pd.DataFrame(rows)
-
-
-def _margin_chart(feasible_sorted):
-    """One bar per assigned cargo, sorted by margin — the ranking IS the point,
-    so length does the work instead of asking the reader to compare numbers."""
-    labels  = [f"{a['cargo_id']} · {a['vessel_id']}" for a in feasible_sorted]
-    values  = [a["margin"]["net_margin_usd"] / 1e6 for a in feasible_sorted]
-    colors  = [STATUS_GOOD if v >= 0 else STATUS_CRITICAL for v in values]
-
-    fig = go.Figure(go.Bar(
-        x=values, y=labels, orientation="h",
-        marker=dict(color=colors, opacity=0.9, line=dict(width=0)),
-        text=[f"${v:,.1f}M" for v in values],
-        textposition="outside",
-        hoverinfo="skip",
-    ))
-    fig.update_layout(
-        bargap=0.5,
-        paper_bgcolor=PAGE_BG, plot_bgcolor=CHART_BG,
-        font=dict(color=TEXT_MUTED),
-        margin=dict(l=10, r=50, t=10, b=10),
-        height=70 + 38 * len(labels),
-        xaxis=dict(title="Net margin ($M)", gridcolor=BORDER),
-        yaxis=dict(autorange="reversed"),
-    )
-    return fig
-
-
-def _signed_usd(value):
-    return f"{'+' if value >= 0 else '−'}{_fmt_usd(abs(value))}"
-
-
-def _price_leg_html(label, formula, estimate, realized):
-    """One pricing leg: formula, price estimated at decision -> real price."""
-    real = f"${realized:.2f}" if realized is not None else "not yet known"
-    return (f"<div style='font-size:0.78rem;color:{TEXT_MUTED};margin-bottom:1px;'>"
-            f"<span style='display:inline-block;min-width:3.2em;'>{label}</span>"
-            f"<span style='color:{TEXT_PRIMARY};'>{formula}</span> · "
-            f"decision ${estimate:.2f} → real {real}</div>")
-
-
-DELIVERY_STATUS_COLOR = {"in window": STATUS_GOOD, "early": TEXT_MUTED, "late": STATUS_CRITICAL}
-
-
-def _detail_row(cargo, a):
-    flexible = cargo["discharge_terminal"] is None
-    type_color = VESSEL_PALETTE[6] if flexible else TERMINAL_LOAD_COLOR
-    m = a["margin"]
-
-    st.markdown(
-        f"<div style='font-size:0.85rem;color:{TEXT_MUTED};margin-bottom:2px;'>"
-        f"{badge_html(a['cargo_id'], type_color)} {badge_html(cargo['contract_type'], TEXT_MUTED)} "
-        f"<span style='color:{TEXT_PRIMARY};margin-left:4px;'>{a['vessel_id']} → "
-        f"{a['discharge_terminal']}</span> · arrival {m['arrival_date']} "
-        f"<span style='color:{DELIVERY_STATUS_COLOR[m['delivery_status']]};'>({m['delivery_status']})</span>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        _price_leg_html("Buy", m["purchase_formula"], m["purchase_price_usd_mmbtu"],
-                        m["realized_purchase_price_usd_mmbtu"])
-        + _price_leg_html("Sell", m["sale_formula"], m["price_usd_mmbtu"], m["realized_price_usd_mmbtu"]),
-        unsafe_allow_html=True,
-    )
-    if m["realized_net_margin_usd"] is not None:
-        delta = m["realized_net_margin_usd"] - m["net_margin_usd"]
-        st.markdown(
-            f"<div style='font-size:0.78rem;color:{TEXT_MUTED};margin-bottom:2px;'>"
-            f"Margin: decision {_fmt_usd(m['net_margin_usd'])} → realized {_fmt_usd(m['realized_net_margin_usd'])} "
-            f"<span style='color:{STATUS_GOOD if delta >= 0 else STATUS_CRITICAL};'>({_signed_usd(delta)})</span></div>",
-            unsafe_allow_html=True,
-        )
-    if len(a["candidates"]) > 1:
-        with st.expander(f"{a['cargo_id']}: compare {len(a['candidates'])} candidate destinations"):
-            st.dataframe(candidates_to_dataframe(a["candidates"]), use_container_width=True, hide_index=True)
-            st.code(format_decision_text(a["cargo_id"], {"chosen": a["margin"], "candidates": a["candidates"]}))
-    st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
 
 def render_pnl():
     inject_theme()
-    st.title("P&L & KPIs")
-    st.caption("Destination decisions, schedule, and fleet performance.")
-    st.caption("Contracts only — spot trading is tracked separately, see the Spot Trading page.")
+    st.title("Contract Book — P&L")
+    vessels = get_fleet()
+    result, enriched = contract_book(vessels)
+    feasible = [e for e in enriched if e["feasible"]]
 
-    VESSELS = get_fleet()
-    result   = assign_cargoes(CARGOES, VESSELS, TERMINALS)
-    enriched = enrich_assignments_with_pnl(result["assignments"], CARGOES, VESSELS, TERMINALS)
-    cargoes_by_id = {c["id"]: c for c in CARGOES}
+    total = sum(e["margin"]["net_margin_usd"] for e in feasible)
+    realized = [e["margin"]["realized_net_margin_usd"] for e in feasible]
+    realized_total = sum(realized) if all(r is not None for r in realized) else None
+    hero_metric("Realized P&L — contracts", fmt_musd(realized_total),
+                f"<i>Expected at decision ({SIM_START_DATE}): {fmt_musd(total)} · "
+                f"{len(feasible)}/{len(CARGOES)} contracts lifted</i>")
+    if result["unassigned"]:
+        st.error(f"🔴 Unserved contracts: {', '.join(u['cargo_id'] for u in result['unassigned'])} — "
+                 f"non-delivery damages {fmt_musd(result['penalty_usd'])}")
 
-    feasible = [a for a in enriched if a["feasible"]]
-    infeasible = [a for a in enriched if not a["feasible"]]
-    total_margin = sum(a["margin"]["net_margin_usd"] for a in feasible)
-
-    # Decided on the closes known at sim start; settled with the real closes
-    # of each formula's averaging period (core/pnl.py, core/pricing.py).
-    settled = [a for a in feasible if a["margin"]["realized_net_margin_usd"] is not None]
-    total_realized = sum(a["margin"]["realized_net_margin_usd"] for a in settled)
-    total_decided  = sum(a["margin"]["net_margin_usd"] for a in settled)
-    sublabel = (f"Realized with real prices: ${total_realized/1e6:,.1f}M · "
-                f"Surprise: {_signed_usd(total_realized - total_decided)}"
-                if settled else None)
-
-    hero_metric("Total fleet net margin (at decision)", f"${total_margin/1e6:,.1f}M",
-                sublabel=sublabel,
-                accent=STATUS_GOOD if total_margin >= 0 else STATUS_CRITICAL)
-    st.caption(
-        f"Each cargo is bought and sold on its contract formulas (oil-indexed, hub-indexed "
-        f"or Henry Hub-linked). Decisions use the real closes known on {SIM_START_DATE}, "
-        f"future closes assumed flat; the realized figure re-prices the same formulas with "
-        f"the real closes of their averaging periods. A formula averaged over a period "
-        f"already in the past (e.g. Brent with a 3-month lag) carries no surprise."
-    )
-
-    feasible_sorted = sorted(feasible, key=lambda a: a["margin"]["net_margin_usd"], reverse=True)
-    st.plotly_chart(_margin_chart(feasible_sorted), use_container_width=True)
+    revenue = sum(e["margin"]["volume_delivered"] * e["margin"]["sale_price_realized"] for e in feasible)
+    purchase = sum(e["margin"]["volume_loaded"] * e["margin"]["purchase_price_realized"] for e in feasible)
+    shipping = sum(e["margin"]["shipping_usd"] for e in feasible)
+    cols = st.columns(3)
+    with cols[0]: compact_metric("Sales", fmt_musd(revenue))
+    with cols[1]: compact_metric("Purchases", fmt_musd(-purchase, signed=True))
+    with cols[2]: compact_metric("Shipping", fmt_musd(-shipping, signed=True))
 
     st.divider()
-    st.subheader("Schedule (Gantt)")
-    render_gantt_chart(enriched, CARGOES, VESSELS, TERMINALS)
+    supply = sum(e["margin"]["supply_value_usd"] for e in feasible)
+    trading = sum(e["margin"]["trading_margin_usd"] for e in feasible)
+    cols = st.columns(2)
+    with cols[0]: compact_metric("Bought below market (at decision)", fmt_musd(supply, signed=True))
+    with cols[1]: compact_metric("Sold vs market, after shipping (at decision)", fmt_musd(trading, signed=True))
+    _margin_chart(feasible)
 
-    st.divider()
-    st.subheader("Detail")
+    st.subheader("Cargo detail")
+    for e in sorted(feasible, key=lambda e: e["cargo_id"]):
+        m = e["margin"]
+        with st.expander(f"{e['cargo_id']} · {e['vessel_id']} → {m['destination_id']} · "
+                         f"realized {fmt_musd(m['realized_net_margin_usd'])} (expected {fmt_musd(m['net_margin_usd'])})"):
+            _cargo_detail(e)
 
-    for a in feasible_sorted:
-        _detail_row(cargoes_by_id[a["cargo_id"]], a)
+    options = _options(vessels)
+    if options:
+        _options_section(options)
 
-    for a in infeasible:
-        st.markdown(
-            f"<div style='font-size:0.85rem;margin-bottom:6px;'>"
-            f"{badge_html(a['cargo_id'], STATUS_CRITICAL)} "
-            f"<span style='color:{STATUS_CRITICAL};'>No feasible destination "
-            f"(draft incompatible or route blocked at every candidate)</span></div>",
-            unsafe_allow_html=True,
-        )
-
-    st.divider()
-
-    kpis = compute_kpis(enriched, CARGOES, VESSELS)
-
-    st.subheader("Volumes & Costs")
-    col1, col2, col3, col4, col5 = st.columns(5)
-    with col1:
-        compact_metric("Total volume contracted", _fmt_mmbtu(kpis["total_volume_mmbtu"]))
-    with col2:
-        compact_metric("Total BOG loss", _fmt_mmbtu(kpis["total_bog_mmbtu"]))
-    with col3:
-        compact_metric("BOG value lost", _fmt_usd(kpis["total_bog_usd"]))
-    with col4:
-        compact_metric("Bunker saving (BOG as fuel)", _fmt_usd(kpis["total_bunker_saving_usd"]))
-    with col5:
-        compact_metric("Net BOG cost", _fmt_usd(kpis["total_bog_usd"] - kpis["total_bunker_saving_usd"]))
-
-    st.divider()
-    alerts = detect_alerts(result["assignments"], CARGOES, VESSELS, TERMINALS)
-    render_alerts_section(alerts)
-
-
-if __name__ == "__main__":
-    render_pnl()
+    st.subheader("Schedule")
+    render_gantt_chart(vessel_jobs(enriched, spot_book(vessels)["decisions"]), vessels)
+    render_alerts_section(detect_alerts(result, enriched, TERMINALS))

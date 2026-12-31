@@ -1,107 +1,102 @@
 # data/cargoes.py
-# Cargoes to be scheduled: contractual obligations to deliver LNG
-# from a loading terminal to a discharge terminal within set windows.
+# The desk's contract programme on day 0 (2025-03-01): the firm cargoes it
+# must lift between March and June 2025, as agreed in the annual delivery
+# programme (ADP) with its suppliers and buyers — running on past the
+# 90-day backtest window, as a real programme does. Liftings are spread
+# over the period, the way term contracts run. The programme deliberately
+# leaves room: about 60% of the fleet's voyages are contract liftings,
+# the rest are spot trades the desk fits in between (core/desk.py).
 #
-# Pricing (core/pricing.py, formula shape in config.py):
-#   sale_pricing     : how the buyer pays. Term contracts with a named buyer
-#                      have a fixed destination and their own formula.
-#                      Omitted -> config.DEFAULT_SALE_PRICING: sold at the
-#                      destination hub on arrival, destination chosen
-#                      economically (flexible DES).
+#   - Qatari supply at Ras Laffan (11.5% Brent): the backbone — monthly
+#     term sales to Kuwait (oil-indexed) and Zeebrugge (TTF), plus
+#     uncommitted equity cargoes.
+#   - US SPA at Sabine Pass (115% HH + $3.00): the two March liftings are
+#     under contract; after that the US ships work the spot market.
+#
+# Every cargo carries its two price legs (formula shape in config.py,
+# evaluation in core/pricing.py):
 #   purchase_pricing : omitted -> config.SUPPLY_PRICING_BY_TERMINAL for the
-#                      loading terminal (the supply contract).
+#                      loading terminal (the desk's supply contract).
+#   sale_pricing     : how the buyer pays. A cargo with a named buyer has a
+#                      fixed destination and its own formula. A cargo with
+#                      no buyer yet has possible_destinations instead and
+#                      no sale_pricing: it is sold at the hub of whichever
+#                      market it is sent to, on arrival — the destination
+#                      choice is the desk's arbitrage decision.
+#   delivery window  : contractual arrival window at a fixed destination. A
+#                      ship arriving early waits at anchor; arriving after
+#                      the window is a breach, so that vessel is infeasible.
+#                      Uncommitted cargoes have no window (None).
+
+TTF_ZEEBRUGGE = {"index": "TTF", "slope": 1.0, "constant": -0.40, "period": "delivery_month"}
+TTF_GATE      = {"index": "TTF", "slope": 1.0, "constant": -0.40, "period": "delivery_month"}
+JKM_FUTTSU    = {"index": "JKM", "slope": 1.0, "constant": 0.0, "period": "delivery_month"}
+KUWAIT_BRENT  = {"index": "BRENT", "slope": 0.122, "constant": 0.30, "period": "3m_before_delivery"}
+OPEN_FROM_US  = ["GATE-ROTTERDAM", "ZEEBRUGGE", "ADRIATIC-LNG", "FUTTSU"]
+OPEN_FROM_QATAR = ["FUTTSU", "DAHEJ", "GATE-ROTTERDAM", "ZEEBRUGGE", "ADRIATIC-LNG"]
+
+
+def _fixed(cid, volume, load, dest, pricing, laycan, window, notes):
+    return {"id": cid, "volume_mmbtu": volume, "loading_terminal": load, "discharge_terminal": dest,
+            "sale_pricing": pricing,
+            "laycan_start": f"2025-{laycan[0]}T00:00", "laycan_end": f"2025-{laycan[1]}T00:00",
+            "delivery_window_start": f"2025-{window[0]}T00:00", "delivery_window_end": f"2025-{window[1]}T00:00",
+            "contract_type": "DES", "notes": notes}
+
+
+def _open(cid, volume, load, destinations, laycan, notes):
+    return {"id": cid, "volume_mmbtu": volume, "loading_terminal": load, "discharge_terminal": None,
+            "possible_destinations": destinations,
+            "laycan_start": f"2025-{laycan[0]}T00:00", "laycan_end": f"2025-{laycan[1]}T00:00",
+            "delivery_window_start": None, "delivery_window_end": None,
+            "contract_type": "FOB", "notes": notes}
+
 
 CARGOES = [
-    {
-        "id":                     "LNG-C02",
-        "volume_mmbtu":           3_000_000,
-        "loading_terminal":       "RAS-LAFFAN",
-        "discharge_terminal":     "ZEEBRUGGE",   # named buyer (Fluxys) -> fixed destination
-        "sale_pricing":           {"index": "TTF", "slope": 1.0, "constant": 0.0,
-                                   "period": "delivery_month"},
-        "laycan_start":           "2025-03-02T00:00",
-        "laycan_end":             "2025-03-04T00:00",
-        "delivery_window_start":  "2025-03-24T00:00",
-        "delivery_window_end":    "2025-03-27T00:00",
-        "contract_type":          "DES",
-        "demurrage_rate_usd_day": 110_000,
-        "priority":               8,
-        "notes":                  "Fluxys contract, TTF-indexed",
-    },
-    {
-        "id":                     "LNG-C03",
-        "volume_mmbtu":           2_200_000,
-        "loading_terminal":       "SABINE-PASS",
-        "discharge_terminal":     "ZEEBRUGGE",
-        "sale_pricing":           {"index": "TTF", "slope": 1.0, "constant": 0.0,
-                                   "period": "delivery_month"},
-        "laycan_start":           "2025-03-14T00:00",
-        "laycan_end":             "2025-03-16T00:00",
-        "delivery_window_start":  "2025-03-27T00:00",
-        "delivery_window_end":    "2025-04-01T00:00",
-        "contract_type":          "FOB",
-        "demurrage_rate_usd_day": 95_000,
-        "priority":               6,
-        "notes":                  "FOB purchase at Sabine Pass (we nominate the vessel), TTF-indexed resale",
-    },
-    {
-        "id":                     "LNG-C04",
-        "volume_mmbtu":           3_500_000,
-        "loading_terminal":       "RAS-LAFFAN",
-        "discharge_terminal":     None,   # DES — seller chooses destination, see core/pnl.py
-        "possible_destinations":  ["FUTTSU", "ZEEBRUGGE", "GATE-ROTTERDAM", "AL-ZOUR"],
-        "laycan_start":           "2025-03-03T00:00",
-        "laycan_end":             "2025-03-04T12:00",
-        "delivery_window_start":  "2025-03-06T00:00",
-        "delivery_window_end":    "2025-03-10T00:00",
-        "contract_type":          "DES",
-        "demurrage_rate_usd_day": 130_000,
-        "priority":               9,
-        "notes":                  "Tight laycan, short haul",
-    },
-    {
-        "id":                     "LNG-C05",
-        "volume_mmbtu":           2_800_000,
-        "loading_terminal":       "RAS-LAFFAN",
-        "discharge_terminal":     None,   # DES — seller chooses destination, see core/pnl.py
-        "possible_destinations":  ["FUTTSU", "ZEEBRUGGE", "GATE-ROTTERDAM", "AL-ZOUR"],
-        "laycan_start":           "2025-03-06T00:00",
-        "laycan_end":             "2025-03-08T00:00",
-        "delivery_window_start":  "2025-03-22T00:00",
-        "delivery_window_end":    "2025-03-26T00:00",
-        "contract_type":          "DES",
-        "demurrage_rate_usd_day": 100_000,
-        "priority":               5,
-        "notes":                  "Spot cargo, flexible delivery window",
-    },
-    {
-        "id":                     "LNG-C06",
-        "volume_mmbtu":           2_100_000,
-        "loading_terminal":       "SABINE-PASS",
-        "discharge_terminal":     "FUTTSU",
-        "sale_pricing":           {"index": "JKM", "slope": 1.0, "constant": 0.0,
-                                   "period": "delivery_month"},
-        "laycan_start":           "2025-03-04T00:00",
-        "laycan_end":             "2025-03-06T00:00",
-        "delivery_window_start":  "2025-03-28T00:00",
-        "delivery_window_end":    "2025-03-31T00:00",
-        "contract_type":          "FOB",
-        "demurrage_rate_usd_day": 90_000,
-        "priority":               4,
-        "notes":                  "FOB purchase at Sabine Pass, JKM-indexed resale, long haul via Panama",
-    },
+    # --- March ---------------------------------------------------------------
+    _fixed("LNG-C01", 3_600_000, "RAS-LAFFAN", "ZEEBRUGGE", TTF_ZEEBRUGGE, ("03-02", "03-04"), ("04-01", "04-07"),
+           "Qatari supply resold DES Zeebrugge, TTF-linked. Round the Cape: Red Sea closed to LNG since Dec 2023."),
+    _fixed("LNG-C03", 4_000_000, "RAS-LAFFAN", "AL-ZOUR", KUWAIT_BRENT, ("03-03", "03-05"), ("03-06", "03-10"),
+           "Monthly term sale to Kuwait, oil-indexed both ways: a lagged Brent margin, no hub exposure."),
+    _fixed("LNG-C05", 3_000_000, "SABINE-PASS", "FUTTSU", JKM_FUTTSU, ("03-05", "03-07"), ("04-01", "04-08"),
+           "US offtake resold DES Futtsu, JKM-linked, via Panama (a Q-Max is too wide for the locks)."),
+    _open("LNG-C04", 3_100_000, "RAS-LAFFAN", OPEN_FROM_QATAR, ("03-07", "03-09"),
+          "Uncommitted Qatari equity cargo: North Asia vs Europe round the Cape."),
+    _open("LNG-C02", 3_000_000, "SABINE-PASS", OPEN_FROM_US, ("03-15", "03-17"),
+          "US FOB offtake, unsold: Europe vs Asia on netback — the classic US destination option."),
+    # --- April ---------------------------------------------------------------
+    _fixed("LNG-C06", 4_000_000, "RAS-LAFFAN", "AL-ZOUR", KUWAIT_BRENT, ("04-01", "04-03"), ("04-04", "04-08"),
+           "Kuwait term sale, April lifting."),
+    _fixed("LNG-C07", 3_500_000, "RAS-LAFFAN", "ZEEBRUGGE", TTF_ZEEBRUGGE, ("04-10", "04-12"), ("05-09", "05-15"),
+           "Zeebrugge term sale, April lifting."),
+    _open("LNG-C08", 3_100_000, "RAS-LAFFAN", OPEN_FROM_QATAR, ("04-20", "04-22"),
+          "Uncommitted Qatari equity cargo."),
+    # --- May -----------------------------------------------------------------
+    _fixed("LNG-C09", 4_000_000, "RAS-LAFFAN", "AL-ZOUR", KUWAIT_BRENT, ("05-02", "05-04"), ("05-05", "05-09"),
+           "Kuwait term sale, May lifting."),
+    _fixed("LNG-C10", 3_500_000, "RAS-LAFFAN", "ZEEBRUGGE", TTF_ZEEBRUGGE, ("05-12", "05-14"), ("06-10", "06-16"),
+           "Zeebrugge term sale, May lifting."),
+    # --- June: the programme runs on past the backtest window -----------------
+    _fixed("LNG-C11", 4_000_000, "RAS-LAFFAN", "AL-ZOUR", KUWAIT_BRENT, ("06-01", "06-03"), ("06-04", "06-08"),
+           "Kuwait term sale, June lifting."),
+    _open("LNG-C12", 3_100_000, "RAS-LAFFAN", OPEN_FROM_QATAR, ("06-08", "06-10"),
+          "Uncommitted Qatari equity cargo."),
 ]
+CARGOES.sort(key=lambda c: c["laycan_start"])
 
 
 if __name__ == "__main__":
     print("=== cargoes.py ===")
-    print(f"  {len(CARGOES)} cargoes loaded\n")
+    print(f"  {len(CARGOES)} contract cargoes, {CARGOES[0]['laycan_start'][:10]} -> {CARGOES[-1]['laycan_end'][:10]}\n")
+    ids = [c["id"] for c in CARGOES]
+    assert len(set(ids)) == len(ids), "cargo ids must be unique"
     for c in CARGOES:
-        if c["discharge_terminal"]:
-            destination = c["discharge_terminal"]
-        else:
-            destination = f"flexible ({len(c['possible_destinations'])} options)"
-        print(f"  [{c['id']:<10}] {c['volume_mmbtu']:>10,} mmBtu  "
-              f"{c['loading_terminal']:<14} -> {destination:<24} "
-              f"{c['contract_type']:<4} priority={c['priority']}")
+        destination = c["discharge_terminal"] or f"open ({', '.join(c['possible_destinations'])})"
+        assert (c["discharge_terminal"] is None) == ("sale_pricing" not in c), \
+            f"{c['id']}: a fixed destination needs a sale formula, an open one must not have one"
+        assert c["laycan_start"] < c["laycan_end"]
+        if c["delivery_window_start"]:
+            assert c["laycan_end"] < c["delivery_window_end"]
+        print(f"  [{c['id']}] laycan {c['laycan_start'][5:10]}  {c['volume_mmbtu']:>10,} mmBtu  "
+              f"{c['loading_terminal']:<12} -> {destination}")
     print("\nOK")

@@ -1,285 +1,83 @@
 # core/disruption.py
-# Disruption simulation: apply a delay to a vessel or take a terminal offline.
-# Recalculates ETAs and detects cascading impacts on assignments.
+# Disruption scenarios — vessel delay, terminal outage, chokepoint closure —
+# run through the same optimizer and P&L as the base case, so the impact is
+# a dollar figure, not a qualitative "this is bad".
 #
-# Future: add route disruption (weather, canal closure, piracy zone).
+# Book value = sum of contract margins - non-delivery damages on any
+# contract the scenario makes impossible to lift. Both runs price on the
+# same decision date, so the delta is the disruption alone, never a market
+# move.
 
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from datetime import datetime, timedelta
-from core.physics import calculate_eta
-from core.constraints import check_laycan_compliance
-from core.optimizer import assign_cargoes
-from core.pnl import enrich_assignments_with_pnl
-from core.market import get_market_snapshot
 
+from config import NON_DELIVERY_PENALTY_USD_MMBTU
+from core.optimizer import schedule_contracts
 
-# ---------------------------------------------------------------------------
-# Vessel delay
-# ---------------------------------------------------------------------------
-
-def apply_vessel_delay(vessel, cargo, route, delay_hours):
-    """
-    Apply a delay to a vessel and recalculate the impact on its cargo.
-
-    'route' must be the route from the vessel's CURRENT position to the
-    cargo's loading terminal (not the full loading -> discharge voyage) —
-    otherwise the ETA is compared against the wrong leg of the trip.
-
-    Returns a dict with:
-      new_eta_iso       : recalculated ETA at loading terminal
-      laycan_status     : ON_TIME / EARLY / LATE after delay
-      delay_hours       : hours late on laycan (0 if not late)
-      demurrage_risk    : True if vessel will arrive after laycan_end
-    """
-    original_departure = datetime.fromisoformat(vessel["available_from"])
-    delayed_departure  = original_departure + timedelta(hours=delay_hours)
-
-    eta = calculate_eta(
-        departure_date_iso=delayed_departure.isoformat(timespec="minutes"),
-        distance_nm=route["distance_nm"],
-        speed_knots=vessel["ballast_speed_knots"],   # current position -> loading terminal: ballast leg
-        weather_delay_hours=route["weather_delay_hours"],
-        canal_delay_hours=route["canal_delay_hours"],
-    )
-
-    laycan = check_laycan_compliance(
-        eta_iso=eta["eta_iso"],
-        laycan_start_iso=cargo["laycan_start"],
-        laycan_end_iso=cargo["laycan_end"],
-    )
-
-    return {
-        "vessel_id":      vessel["id"],
-        "cargo_id":       cargo["id"],
-        "delay_hours":    delay_hours,
-        "new_eta_iso":    eta["eta_iso"],
-        "laycan_status":  laycan["status"],
-        "hours_late":     laycan["delay_hours"],
-        "demurrage_risk": laycan["demurrage_risk"],
-    }
-
-
-# ---------------------------------------------------------------------------
-# Terminal offline
-# ---------------------------------------------------------------------------
-
-def apply_terminal_offline(terminal, cargoes, offline_start_iso, offline_end_iso):
-    """
-    Take a terminal offline for a period and identify all affected cargoes.
-
-    A cargo is affected if its loading or discharge terminal matches
-    AND its laycan window overlaps with the offline period.
-
-    Returns a dict with:
-      terminal_id     : terminal taken offline
-      offline_start   : start of offline period
-      offline_end     : end of offline period
-      affected_cargoes: list of {cargo_id, reason}
-      clear_cargoes   : list of cargo_ids not impacted
-    """
-    offline_start = datetime.fromisoformat(offline_start_iso)
-    offline_end   = datetime.fromisoformat(offline_end_iso)
-
-    affected = []
-    clear    = []
-
-    for cargo in cargoes:
-        is_loading_terminal   = cargo["loading_terminal"] == terminal["id"]
-        is_discharge_terminal = (cargo.get("discharge_terminal") == terminal["id"]
-                                  or terminal["id"] in cargo.get("possible_destinations", []))
-
-        if not is_loading_terminal and not is_discharge_terminal:
-            clear.append(cargo["id"])
-            continue
-
-        # Check if the laycan window overlaps with offline period
-        laycan_start = datetime.fromisoformat(cargo["laycan_start"])
-        laycan_end   = datetime.fromisoformat(cargo["laycan_end"])
-        overlap      = laycan_start < offline_end and offline_start < laycan_end
-
-        if overlap:
-            role = "loading" if is_loading_terminal else "discharge"
-            affected.append({
-                "cargo_id": cargo["id"],
-                "reason":   f"{role} terminal {terminal['id']} offline during laycan",
-            })
-        else:
-            clear.append(cargo["id"])
-
-    return {
-        "terminal_id":      terminal["id"],
-        "offline_start":    offline_start_iso,
-        "offline_end":      offline_end_iso,
-        "affected_cargoes": affected,
-        "clear_cargoes":    clear,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Terminal offline -> cargo list transformation
-# ---------------------------------------------------------------------------
-
-def apply_terminal_offline_to_cargoes(terminal, cargoes, offline_start_iso, offline_end_iso):
-    """
-    Turn a terminal-offline period into a modified cargo list, ready to feed
-    into assign_cargoes(). Never mutates the input cargoes — CARGOES is a
-    module-level list shared by every Streamlit page, mutating in place
-    would leak the disruption into every other page in the session.
-
-    A cargo whose loading terminal is offline, or whose only possible
-    destination (fixed FOB, or the last remaining DES candidate) is offline,
-    can't be served at all and is dropped. A DES cargo with several
-    candidate destinations just loses that one option and stays in the list.
-
-    Returns a dict with:
-      cargoes              : new cargo list (drop-in replacement for CARGOES)
-      dropped               : [{cargo_id, reason}] cargoes entirely unservable
-      destination_removed   : [{cargo_id, removed_destination}] DES cargoes
-                               that lost one option but remain servable
-    """
-    overlap_check = apply_terminal_offline(terminal, cargoes, offline_start_iso, offline_end_iso)
-    affected_ids = {a["cargo_id"] for a in overlap_check["affected_cargoes"]}
-
-    new_cargoes = []
-    dropped = []
-    destination_removed = []
-
-    for cargo in cargoes:
-        if cargo["id"] not in affected_ids:
-            new_cargoes.append(cargo)
-            continue
-
-        if cargo["loading_terminal"] == terminal["id"]:
-            dropped.append({"cargo_id": cargo["id"], "reason": f"loading terminal {terminal['id']} offline"})
-            continue
-
-        if cargo.get("discharge_terminal") == terminal["id"]:
-            dropped.append({"cargo_id": cargo["id"], "reason": f"fixed destination {terminal['id']} offline"})
-            continue
-
-        remaining = [d for d in cargo.get("possible_destinations", []) if d != terminal["id"]]
-        if not remaining:
-            dropped.append({"cargo_id": cargo["id"], "reason": "all possible destinations offline"})
-            continue
-
-        new_cargo = dict(cargo)
-        new_cargo["possible_destinations"] = remaining
-        new_cargoes.append(new_cargo)
-        destination_removed.append({"cargo_id": cargo["id"], "removed_destination": terminal["id"]})
-
-    return {"cargoes": new_cargoes, "dropped": dropped, "destination_removed": destination_removed}
-
-
-# ---------------------------------------------------------------------------
-# Vessel delay -> vessel list transformation
-# ---------------------------------------------------------------------------
 
 def apply_vessel_delay_to_vessels(vessels, vessel_id, delay_hours):
+    """Copy of `vessels` with vessel_id available delay_hours later."""
+    return [{**v, "available_from": (datetime.fromisoformat(v["available_from"])
+                                     + timedelta(hours=delay_hours)).isoformat(timespec="minutes")}
+            if v["id"] == vessel_id else v for v in vessels]
+
+
+def _run(cargoes, vessels, terminals, closed, outages, all_cargo_ids, volume_by_id):
+    """The contract programme re-planned on day 0 under the scenario."""
+    s = schedule_contracts(cargoes, vessels, terminals, closed, outages)
+    by_cargo = {m["cargo_id"]: {"vessel_id": vid, "discharge_terminal": m["destination_id"], "margin": m}
+                for vid, chain in s["chains"].items() for m in chain}
+    unserved = [cid for cid in all_cargo_ids if cid not in by_cargo]
+    margin = sum(e["margin"]["net_margin_usd"] for e in by_cargo.values())
+    penalty = sum(volume_by_id[cid] * NON_DELIVERY_PENALTY_USD_MMBTU for cid in unserved)
+    return {"by_cargo": by_cargo, "unserved": unserved, "margin_usd": margin, "penalty_usd": penalty,
+            "book_value_usd": margin - penalty, "chains": s["chains"], "unassigned": s["unassigned"]}
+
+
+def simulate_disruption_impact(cargoes, vessels, terminals, scenario_vessels=None,
+                               scenario_closed_chokepoints=None, scenario_outages=None):
     """
-    Return a copy of `vessels` where vessel_id's available_from is pushed
-    back by delay_hours. Feeds directly into assign_cargoes() /
-    enrich_assignments_with_pnl(), which already read available_from for
-    reachability, ETA and demurrage — no logic duplicated here. Never
-    mutates the input list (see apply_terminal_offline_to_cargoes).
+    Base case vs scenario.
+      scenario_vessels            : e.g. a delayed vessel (apply_vessel_delay_to_vessels)
+      scenario_closed_chokepoints : the FULL closure set (None = base case)
+      scenario_outages            : {terminal_id: [(start_iso, end_iso)]} terminals offline —
+                                    loading/discharge waits for the berth, or the
+                                    pairing becomes infeasible (core/voyage.py)
+    A contract no vessel can lift any more counts as unserved: damages are owed.
+
+    Returns {"baseline", "scenario", "delta_usd", "cargo_diffs"}.
     """
-    delayed = []
-    for vessel in vessels:
-        if vessel["id"] != vessel_id:
-            delayed.append(vessel)
-            continue
-        new_available_from = (datetime.fromisoformat(vessel["available_from"])
-                               + timedelta(hours=delay_hours)).isoformat(timespec="minutes")
-        delayed.append({**vessel, "available_from": new_available_from})
-    return delayed
+    ids = [c["id"] for c in cargoes]
+    volume_by_id = {c["id"]: c["volume_mmbtu"] for c in cargoes}
+    baseline = _run(cargoes, vessels, terminals, None, None, ids, volume_by_id)
+    scenario = _run(cargoes, scenario_vessels if scenario_vessels is not None else vessels,
+                    terminals, scenario_closed_chokepoints, scenario_outages, ids, volume_by_id)
 
-
-# ---------------------------------------------------------------------------
-# Fleet-wide impact simulation
-# ---------------------------------------------------------------------------
-
-def simulate_disruption_impact(cargoes, vessels, terminals, scenario_cargoes=None,
-                                scenario_vessels=None, scenario_closed_chokepoints=None,
-                                market_snapshot=None):
-    """
-    Compare a baseline (no disruption) fleet run against a disrupted
-    scenario, both priced with the same market_snapshot so the $ delta
-    reflects only the disruption, never market noise.
-
-    Returns a dict with:
-      baseline / scenario   : {"total_margin_usd", "enriched"}
-      delta_usd, delta_pct
-      cargo_diffs            : per-cargo comparison, "changed" flag
-      newly_unassigned_with_priority : [(cargo_id, priority)] assigned in
-                                        baseline, unassigned in scenario
-    """
-    if market_snapshot is None:
-        market_snapshot = get_market_snapshot()
-
-    cargoes_by_id = {c["id"]: c for c in cargoes}
-
-    baseline_result   = assign_cargoes(cargoes, vessels, terminals)
-    baseline_enriched = enrich_assignments_with_pnl(
-        baseline_result["assignments"], cargoes, vessels, terminals, market_snapshot=market_snapshot)
-
-    scenario_result = assign_cargoes(
-        scenario_cargoes if scenario_cargoes is not None else cargoes,
-        scenario_vessels if scenario_vessels is not None else vessels,
-        terminals,
-        scenario_closed_chokepoints,
-    )
-    scenario_enriched = enrich_assignments_with_pnl(
-        scenario_result["assignments"],
-        scenario_cargoes if scenario_cargoes is not None else cargoes,
-        scenario_vessels if scenario_vessels is not None else vessels,
-        terminals, scenario_closed_chokepoints, market_snapshot=market_snapshot)
-
-    baseline_by_cargo = {e["cargo_id"]: e for e in baseline_enriched if e["feasible"]}
-    scenario_by_cargo  = {e["cargo_id"]: e for e in scenario_enriched  if e["feasible"]}
-
-    baseline_total = sum(e["margin"]["net_margin_usd"] for e in baseline_by_cargo.values())
-    scenario_total  = sum(e["margin"]["net_margin_usd"] for e in scenario_by_cargo.values())
-    delta_usd = scenario_total - baseline_total
-    delta_pct = (delta_usd / baseline_total * 100) if baseline_total else 0.0
-
-    cargo_diffs = []
-    all_cargo_ids = {c["id"] for c in cargoes} | set(baseline_by_cargo) | set(scenario_by_cargo)
-    for cargo_id in sorted(all_cargo_ids):
-        b = baseline_by_cargo.get(cargo_id)
-        s = scenario_by_cargo.get(cargo_id)
-        b_margin = b["margin"]["net_margin_usd"] if b else 0.0
-        s_margin = s["margin"]["net_margin_usd"] if s else 0.0
-        changed = (b is None) != (s is None) or (b and s and (
-            b["vessel_id"] != s["vessel_id"] or b["discharge_terminal"] != s["discharge_terminal"]))
-        cargo_diffs.append({
-            "cargo_id":              cargo_id,
-            "priority":              cargoes_by_id.get(cargo_id, {}).get("priority"),
-            "baseline_vessel":       b["vessel_id"] if b else None,
-            "baseline_destination":  b["discharge_terminal"] if b else None,
-            "baseline_margin_usd":   b_margin,
-            "scenario_vessel":       s["vessel_id"] if s else None,
-            "scenario_destination":  s["discharge_terminal"] if s else None,
-            "scenario_margin_usd":   s_margin,
-            "margin_delta_usd":      s_margin - b_margin,
-            "changed":               bool(changed),
+    diffs = []
+    for cid in ids:
+        b, s = baseline["by_cargo"].get(cid), scenario["by_cargo"].get(cid)
+        b_val = b["margin"]["net_margin_usd"] if b else -volume_by_id[cid] * NON_DELIVERY_PENALTY_USD_MMBTU
+        s_val = s["margin"]["net_margin_usd"] if s else -volume_by_id[cid] * NON_DELIVERY_PENALTY_USD_MMBTU
+        changed = (b is None) != (s is None) or bool(b and s and (
+            b["vessel_id"] != s["vessel_id"] or b["discharge_terminal"] != s["discharge_terminal"]
+            or abs(s_val - b_val) > 1))
+        diffs.append({
+            "cargo_id":             cid,
+            "baseline_vessel":      b["vessel_id"] if b else None,
+            "baseline_destination": b["discharge_terminal"] if b else None,
+            "baseline_value_usd":   b_val,
+            "scenario_vessel":      s["vessel_id"] if s else None,
+            "scenario_destination": s["discharge_terminal"] if s else None,
+            "scenario_via":         s["margin"]["via"] if s else None,
+            "scenario_value_usd":   s_val,
+            "delta_usd":            s_val - b_val,
+            "changed":              changed,
         })
-
-    newly_unassigned_with_priority = [
-        (cid, cargoes_by_id[cid]["priority"])
-        for cid in baseline_by_cargo
-        if cid not in scenario_by_cargo and cid in cargoes_by_id
-    ]
-
-    return {
-        "baseline":  {"total_margin_usd": baseline_total, "enriched": baseline_enriched},
-        "scenario":  {"total_margin_usd": scenario_total,  "enriched": scenario_enriched},
-        "delta_usd": delta_usd,
-        "delta_pct": delta_pct,
-        "cargo_diffs": cargo_diffs,
-        "newly_unassigned_with_priority": newly_unassigned_with_priority,
-    }
+    return {"baseline": baseline, "scenario": scenario,
+            "delta_usd": scenario["book_value_usd"] - baseline["book_value_usd"], "cargo_diffs": diffs}
 
 
 # ---------------------------------------------------------------------------
@@ -290,74 +88,47 @@ if __name__ == "__main__":
     from data.vessels   import VESSELS
     from data.cargoes   import CARGOES
     from data.terminals import TERMINALS
-    from core.routing   import build_route
+    from config import BASELINE_CLOSED_CHOKEPOINTS
 
     print("=== core/disruption.py ===")
 
-    # --- Vessel delay ---
-    vessel = next(v for v in VESSELS if v["id"] == "VESSEL-QF-01")
-    cargo  = next(c for c in CARGOES if c["id"] == "LNG-C02")
-    terms  = {t["id"]: t for t in TERMINALS}
+    def report(name, impact):
+        print(f"\n-- {name} --")
+        print(f"  book value ${impact['baseline']['book_value_usd']/1e6:,.2f}M -> "
+              f"${impact['scenario']['book_value_usd']/1e6:,.2f}M  (delta ${impact['delta_usd']/1e6:+,.2f}M)")
+        for d in impact["cargo_diffs"]:
+            if d["changed"]:
+                print(f"  {d['cargo_id']}: {d['baseline_vessel']}->{d['baseline_destination']}  =>  "
+                      f"{d['scenario_vessel']}->{d['scenario_destination']} via {d['scenario_via']}  "
+                      f"{d['delta_usd']/1e6:+.2f}M")
+        assert abs(sum(d["delta_usd"] for d in impact["cargo_diffs"]) - impact["delta_usd"]) < 2
 
-    vessel_position = {"id": vessel["id"], "lat": vessel["current_lat"], "lon": vessel["current_lon"]}
-    route = build_route(vessel_position, terms[cargo["loading_terminal"]])
+    none = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS)
+    assert none["delta_usd"] == 0 and not any(d["changed"] for d in none["cargo_diffs"])
 
-    print(f"\n-- Vessel delay --")
-    print(f"  Vessel : {vessel['id']}")
-    print(f"  Cargo  : {cargo['id']}  laycan {cargo['laycan_start']} -> {cargo['laycan_end']}")
+    report("VESSEL-TFDE-02 delayed 72h (the re-plan absorbs it: no cost)",
+           simulate_disruption_impact(CARGOES, VESSELS, TERMINALS,
+                                      scenario_vessels=apply_vessel_delay_to_vessels(VESSELS, "VESSEL-TFDE-02", 72)))
 
-    for delay in [0, 12, 24, 48]:
-        r = apply_vessel_delay(vessel, cargo, route, delay_hours=delay)
-        print(f"  +{delay:>2}h delay -> ETA {r['new_eta_iso']}  "
-              f"laycan={r['laycan_status']:<8} "
-              f"{'DEMURRAGE RISK' if r['demurrage_risk'] else ''}")
+    impact = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS,
+                                        scenario_outages={"FUTTSU": [("2025-03-20T00:00", "2025-04-05T00:00")]})
+    report("Futtsu offline 20 Mar - 5 Apr (cargoes wait for the berth)", impact)
 
-    # --- Terminal offline ---
-    terminal = next(t for t in TERMINALS if t["id"] == "RAS-LAFFAN")
+    impact = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS,
+                                        scenario_outages={"RAS-LAFFAN": [("2025-03-01T00:00", "2025-03-05T00:00")]})
+    report("Ras Laffan offline 1-5 Mar (C01 laycan lost, C03 loads on the last laycan day)", impact)
+    assert "LNG-C01" in impact["scenario"]["unserved"] and "LNG-C03" not in impact["scenario"]["unserved"]
 
-    print(f"\n-- Terminal offline --")
-    print(f"  Terminal: {terminal['id']}  offline 2025-03-02T00:00 -> 2025-03-04T00:00\n")
+    base = set(BASELINE_CLOSED_CHOKEPOINTS)
+    panama = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS, scenario_closed_chokepoints=base | {"PANAMA"})
+    report("Panama closed", panama)
+    assert panama["delta_usd"] < 0
 
-    result = apply_terminal_offline(
-        terminal=terminal,
-        cargoes=CARGOES,
-        offline_start_iso="2025-03-02T00:00",
-        offline_end_iso="2025-03-04T00:00",
-    )
+    hormuz = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS, scenario_closed_chokepoints=base | {"HORMUZ"})
+    report("Hormuz closed", hormuz)
+    assert set(hormuz["scenario"]["unserved"]) >= {"LNG-C01", "LNG-C04"}
 
-    print(f"  Affected ({len(result['affected_cargoes'])}):")
-    for a in result["affected_cargoes"]:
-        print(f"    {a['cargo_id']:<10} : {a['reason']}")
-
-    print(f"\n  Not affected ({len(result['clear_cargoes'])}):")
-    for c_id in result["clear_cargoes"]:
-        print(f"    {c_id}")
-
-    # --- Fleet-wide impact: terminal offline ---
-    print(f"\n-- Fleet impact: {terminal['id']} offline 2025-03-01T00:00 -> 2025-03-04T00:00 --")
-    offline_transform = apply_terminal_offline_to_cargoes(
-        terminal, CARGOES, "2025-03-01T00:00", "2025-03-04T00:00")
-    print(f"  Dropped ({len(offline_transform['dropped'])}): "
-          f"{[d['cargo_id'] for d in offline_transform['dropped']]}")
-    print(f"  Destination removed ({len(offline_transform['destination_removed'])}): "
-          f"{[d['cargo_id'] for d in offline_transform['destination_removed']]}")
-
-    impact = simulate_disruption_impact(
-        CARGOES, VESSELS, TERMINALS, scenario_cargoes=offline_transform["cargoes"])
-    print(f"  Baseline margin : ${impact['baseline']['total_margin_usd']:,.0f}")
-    print(f"  Scenario margin : ${impact['scenario']['total_margin_usd']:,.0f}")
-    print(f"  Delta           : ${impact['delta_usd']:,.0f} ({impact['delta_pct']:+.1f}%)")
-    for cid, priority in impact["newly_unassigned_with_priority"]:
-        print(f"  ! {cid} (priority={priority}) newly UNASSIGNED under this disruption")
-
-    # --- Fleet-wide impact: vessel delay ---
-    print(f"\n-- Fleet impact: {vessel['id']} delayed 200h --")
-    delayed_vessels = apply_vessel_delay_to_vessels(VESSELS, vessel["id"], 200)
-    impact2 = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS, scenario_vessels=delayed_vessels)
-    print(f"  Baseline margin : ${impact2['baseline']['total_margin_usd']:,.0f}")
-    print(f"  Scenario margin : ${impact2['scenario']['total_margin_usd']:,.0f}")
-    print(f"  Delta           : ${impact2['delta_usd']:,.0f} ({impact2['delta_pct']:+.1f}%)")
-    for cid, priority in impact2["newly_unassigned_with_priority"]:
-        print(f"  ! {cid} (priority={priority}) newly UNASSIGNED under this disruption")
-
+    reopened = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS, scenario_closed_chokepoints=set())
+    report("Red Sea reopens (Suez open again)", reopened)
+    assert reopened["delta_usd"] >= 0, "reopening a lane only adds options: it can't make the book worse"
     print("\nOK")

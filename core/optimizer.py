@@ -1,312 +1,208 @@
 # core/optimizer.py
-# Cargo -> vessel assignment.
+# Fleet scheduling as a set-partitioning MILP (PuLP / CBC).
 #
-# Uses dynamic routing (core/routing.py) — no hardcoded routes.
-# Any terminal pair is valid.
+# Each vessel works a CHAIN of contract voyages: it discharges one cargo,
+# ballasts to the next loading port, lifts the next cargo — a chain is
+# feasible only if every leg makes its laycan and delivery window
+# (core/voyage.py). For every vessel and every way it can start (stay as
+# it is, or first sail a spot voyage offered today), the scheduler
+# enumerates its feasible chains and keeps, for each SET of contracts a
+# chain covers, the most profitable one. The MILP then picks one
+# (start, chain) per vessel:
 #
-# Solvers:
-#   assign_cargoes_greedy        : priority-based greedy, no dependencies
-#   assign_cargoes_milp_priority : MILP maximizing total priority (Phase 1,
-#                                  kept for side-by-side comparison in the
-#                                  self-test — destination chosen separately
-#                                  afterward by core/pnl.py)
-#   assign_cargoes_milp_margin   : MILP maximizing total net margin — chooses
-#                                  vessel AND destination together (Phase 2)
+#   maximize  sum  value[v, k] * y[v, k]  -  sum  penalty[c] * (1 - covered[c])
+#   s.t.      each vessel takes exactly one option (possibly "do nothing")
+#             each contract is covered by at most one vessel
 #
-# assign_cargoes() is the sole public entry point: margin MILP if PuLP is
-# available, priority-based greedy otherwise. Signature and return shape
-# ({"assignments": [...], "unassigned": [...]}) never change, so no ui/ file
-# needs to know which solver actually ran.
+#   value = spot margin (if the option starts with a spot voyage)
+#           + margins of the contracts in the chain
+#
+# That is the trade-off a desk makes every morning: a spot voyage is only
+# taken if the book as a whole is worth more with it — the vessel still
+# makes its next contract, or another vessel can take that contract for
+# less than the spot trade earns. Leaving a firm contract unlifted costs
+# non-delivery damages (config.NON_DELIVERY_PENALTY_USD_MMBTU), so it only
+# happens when no vessel can physically lift it.
+#
+# Hire is charged only while a vessel works a voyage (ballast to
+# discharge): idle time between voyages costs nothing here because it is
+# exactly the time the spot desk can use.
 
 import sys
 import os
-import math
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from datetime import datetime, timedelta
-from core.constraints import check_draft_compatibility
-from core.routing import build_route
+from datetime import timedelta, datetime
+
+import pulp
+
+from config import NON_DELIVERY_PENALTY_USD_MMBTU, SIM_START_DATE
 from core.pnl import best_destination_for_cargo
-from core.market import get_market_snapshot
 
 
-# ---------------------------------------------------------------------------
-# Compatibility check
-# ---------------------------------------------------------------------------
-
-def _is_compatible(vessel, cargo, terminals_by_id, closed_chokepoints=None):
-    """
-    Return (compatible: bool, reason: str).
-    Checks capacity, draft, reachability via dynamic routing.
-    """
-    LNG_ENERGY_DENSITY = 21.0
-
-    # Capacity
-    if vessel["capacity_m3"] * LNG_ENERGY_DENSITY < cargo["volume_mmbtu"]:
-        return False, "capacity too small"
-
-    # Draft at loading terminal
-    loading_term = terminals_by_id[cargo["loading_terminal"]]
-    draft = check_draft_compatibility(vessel["vessel_class"], loading_term["max_draft_m"])
-    if not draft["compatible"]:
-        return False, "draft incompatible"
-
-    # Reachability: can vessel reach loading terminal before laycan_end?
-    # Uses the real routed distance (build_route), not straight-line —
-    # a straight line can be shorter than the real shipping route when a
-    # chokepoint detour is involved, which would wrongly call a vessel
-    # "reachable" when the actual route gets there too late. Ballast
-    # (empty) speed, since this is the vessel sailing to pick up cargo,
-    # not carrying it yet.
-    vessel_position = {"id": "VESSEL_POSITION", "lat": vessel["current_lat"], "lon": vessel["current_lon"]}
-    route_to_load = build_route(vessel_position, loading_term, closed_chokepoints)
-    if route_to_load["blocked"]:
-        return False, f"no route to {cargo['loading_terminal']} given closed chokepoints"
-
-    transit_days = (route_to_load["distance_nm"] / vessel["ballast_speed_knots"]
-                     + route_to_load["weather_delay_hours"] + route_to_load["canal_delay_hours"]) / 24.0
-    vessel_available = datetime.fromisoformat(vessel["available_from"])
-    earliest_arrival = vessel_available + timedelta(days=transit_days)
-    laycan_end       = datetime.fromisoformat(cargo["laycan_end"])
-
-    if earliest_arrival > laycan_end:
-        return False, f"cannot reach {cargo['loading_terminal']} before laycan end"
-
-    # Route feasibility (chokepoints)
-    # For cargoes with a fixed discharge_terminal, that single leg must be
-    # reachable. For flexible (DES) cargoes, at least one of the possible
-    # destinations must remain reachable — the actual destination is chosen
-    # later, economically, in core/pnl.py.
-    if closed_chokepoints:
-        candidates = [cargo["discharge_terminal"]] if cargo.get("discharge_terminal") \
-                     else cargo.get("possible_destinations", [])
-        reachable = any(
-            not build_route(loading_term, terminals_by_id[dest_id], closed_chokepoints)["blocked"]
-            for dest_id in candidates
-        )
-        if not reachable:
-            return False, "no reachable destination given closed chokepoints"
-
-    return True, "ok"
+def _dt(x):
+    return x if isinstance(x, datetime) else datetime.fromisoformat(x)
 
 
-# ---------------------------------------------------------------------------
-# Margin for one (cargo, vessel) pair — best destination included
-# ---------------------------------------------------------------------------
-
-def _margin_for_pair(cargo, vessel, terminals_by_id, closed_chokepoints, market_snapshot):
-    """
-    Return (feasible: bool, margin_usd: float|None, destination_id: str|None, reason: str).
-
-    Two-stage filter: the cheap _is_compatible() check first (capacity,
-    draft at loading, reachability) rules out most pairs before any
-    routing/BOG/pricing math runs. Only survivors go through
-    core.pnl.best_destination_for_cargo(), which also catches feasibility
-    gaps _is_compatible() can't see (draft at the destination, per-candidate
-    chokepoint blocking).
-    """
-    ok, reason = _is_compatible(vessel, cargo, terminals_by_id, closed_chokepoints)
-    if not ok:
-        return False, None, None, reason
-
-    result = best_destination_for_cargo(cargo, vessel, terminals_by_id, closed_chokepoints, market_snapshot)
-    if result["chosen"] is None:
-        return False, None, None, "no feasible destination (draft or route blocked at every candidate)"
-
-    return True, result["chosen"]["net_margin_usd"], result["chosen"]["destination_id"], "ok"
+def start_state(vessel):
+    """Where and when a vessel starts on day 0."""
+    return {"lat": vessel["current_lat"], "lon": vessel["current_lon"], "at": vessel["current_position"],
+            "free_at": _dt(vessel["available_from"])}
 
 
-# ---------------------------------------------------------------------------
-# Solver 1 — Greedy
-# ---------------------------------------------------------------------------
+def end_state(plan, terminals_by_id):
+    """Where and when a vessel is free after a voyage."""
+    t = terminals_by_id[plan["dest_terminal_id"]]
+    free = plan["discharge_end"]
+    if free.second or free.microsecond:             # round UP to the minute: vessel_at() keeps minutes only
+        free = free.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    return {"lat": t["lat"], "lon": t["lon"], "at": t["name"], "free_at": free}
 
-def assign_cargoes_greedy(cargoes, vessels, terminals, closed_chokepoints=None):
-    terminals_by_id     = {t["id"]: t for t in terminals}
-    sorted_cargoes      = sorted(cargoes, key=lambda c: c["priority"], reverse=True)
-    assigned_vessel_ids = set()
-    assignments = []
-    unassigned  = []
 
-    for cargo in sorted_cargoes:
-        chosen  = None
-        reasons = []
+def vessel_at(vessel, state):
+    """The vessel as core/voyage.py sees it when it starts from `state`."""
+    return {**vessel, "current_lat": state["lat"], "current_lon": state["lon"], "current_position": state["at"],
+            "available_from": state["free_at"].isoformat(timespec="minutes")}
 
-        for vessel in vessels:
-            if vessel["id"] in assigned_vessel_ids:
-                reasons.append(f"{vessel['id']}: already assigned")
+
+class ChainBuilder:
+    """Enumerates and prices the contract chains a vessel can work from a
+    given state, with every voyage priced on prices known `as_of`.
+    Memoized per state: a chain's continuation only depends on where and
+    when the vessel becomes free."""
+
+    def __init__(self, cargoes, terminals_by_id, as_of=SIM_START_DATE, closed=None, outages=None):
+        self.cargoes = sorted(cargoes, key=lambda c: c["laycan_start"])
+        self.terminals_by_id = terminals_by_id
+        self.as_of, self.closed, self.outages = as_of, closed, outages
+        self._steps, self._chains = {}, {}
+
+    def _key(self, vessel, state):
+        return (vessel["id"], state["lat"], state["lon"], state["free_at"])
+
+    def steps(self, vessel, state, cargo):
+        """Feasible ways to lift `cargo` from `state`: the best voyage per
+        destination (one per destination of an open cargo)."""
+        key = self._key(vessel, state) + (cargo["id"],)
+        if key not in self._steps:
+            res = best_destination_for_cargo(cargo, vessel_at(vessel, state), self.terminals_by_id,
+                                             self.closed, self.outages, self.as_of)
+            self._steps[key] = (res["candidates"], res["infeasible"])
+        return self._steps[key][0]
+
+    def chains(self, vessel, state):
+        """{frozenset(cargo ids): (value, [margin, ...])} — the most
+        profitable chain for each set of contracts, the empty chain included."""
+        key = self._key(vessel, state)
+        if key in self._chains:
+            return self._chains[key]
+        best = {frozenset(): (0.0, [])}
+        for cargo in self.cargoes:
+            if _dt(cargo["laycan_end"]) < state["free_at"]:
                 continue
-            ok, reason = _is_compatible(vessel, cargo, terminals_by_id, closed_chokepoints)
-            if not ok:
-                reasons.append(f"{vessel['id']}: {reason}")
-                continue
-            chosen = vessel
-            break
+            for step in self.steps(vessel, state, cargo):
+                tail = self.chains(vessel, end_state(step["plan"], self.terminals_by_id))
+                for covered, (value, margins) in tail.items():
+                    if cargo["id"] in covered:
+                        continue
+                    k = covered | {cargo["id"]}
+                    v = step["net_margin_usd"] + value
+                    if k not in best or v > best[k][0]:
+                        best[k] = (v, [{**step, "cargo_id": cargo["id"]}] + margins)
+        self._chains[key] = best
+        return best
 
-        if chosen:
-            assigned_vessel_ids.add(chosen["id"])
-            assignments.append({"cargo_id": cargo["id"], "vessel_id": chosen["id"]})
-        else:
-            unassigned.append({"cargo_id": cargo["id"],
-                               "reason": "; ".join(reasons) or "no vessels"})
-
-    return {"assignments": assignments, "unassigned": unassigned}
+    def why_not(self, vessel, state, cargo):
+        """Reasons a vessel can't lift a cargo from a state (for reporting)."""
+        self.steps(vessel, state, cargo)
+        return sorted({r["reason"] for r in self._steps[self._key(vessel, state) + (cargo["id"],)][1]})
 
 
-# ---------------------------------------------------------------------------
-# Solver 2 — MILP, priority-based (Phase 1)
-# ---------------------------------------------------------------------------
-
-def assign_cargoes_milp_priority(cargoes, vessels, terminals, closed_chokepoints=None):
+def solve(options_by_vessel, cargoes, slot_capacity=None, slots_used=None):
     """
-    Maximizes total priority. Destination is not considered here — it's
-    chosen separately, afterward, by core/pnl.py. Kept for side-by-side
-    comparison against assign_cargoes_milp_margin() in the self-test; no
-    longer called by assign_cargoes().
+    options_by_vessel: {vessel_id: [{"value_before": spot margin or 0,
+                                     "spot": spot voyage or None,
+                                     "chains": ChainBuilder.chains(...)}]}
+    slot_capacity: if set, at most this many spot voyages per spot["slot"]
+                   (a buyer's tender), less slots_used[slot] already sold.
+    Returns ({vessel_id: {"spot", "chain": [margins], "value"}},
+             covered cargo ids, objective).
     """
-    import pulp
+    penalty = {c["id"]: c["volume_mmbtu"] * NON_DELIVERY_PENALTY_USD_MMBTU for c in cargoes}
+    cols = []                                       # (vessel, option, covered set, value, chain)
+    for vid, options in options_by_vessel.items():
+        for oi, opt in enumerate(options):
+            for covered, (value, chain) in opt["chains"].items():
+                cols.append((vid, oi, covered, opt["value_before"] + value, chain))
 
-    terminals_by_id = {t["id"]: t for t in terminals}
-
-    compatible = {}
-    for cargo in cargoes:
-        for vessel in vessels:
-            ok, _ = _is_compatible(vessel, cargo, terminals_by_id, closed_chokepoints)
-            compatible[(cargo["id"], vessel["id"])] = ok
-
-    x = {
-        (c["id"], v["id"]): pulp.LpVariable(f"x_{c['id']}_{v['id']}", cat="Binary")
-        for c in cargoes for v in vessels
-    }
-
-    prob = pulp.LpProblem("cargo_vessel_assignment", pulp.LpMaximize)
-    prob += pulp.lpSum(
-        c["priority"] * x[(c["id"], v["id"])]
-        for c in cargoes for v in vessels
-        if compatible[(c["id"], v["id"])]
-    )
-
-    for c in cargoes:
-        prob += pulp.lpSum(x[(c["id"], v["id"])] for v in vessels) <= 1
-    for v in vessels:
-        prob += pulp.lpSum(x[(c["id"], v["id"])] for c in cargoes) <= 1
-    for c in cargoes:
-        for v in vessels:
-            if not compatible[(c["id"], v["id"])]:
-                prob += x[(c["id"], v["id"])] == 0
-
+    y = [pulp.LpVariable(f"y{i}", cat="Binary") for i in range(len(cols))]
+    prob = pulp.LpProblem("fleet_schedule", pulp.LpMaximize)
+    covered_expr = {cid: [] for cid in penalty}
+    by_vessel = {vid: [] for vid in options_by_vessel}
+    for i, col in enumerate(cols):
+        by_vessel[col[0]].append(y[i])
+        for cid in col[2]:
+            covered_expr[cid].append(y[i])
+    prob += (pulp.lpSum(col[3] * y[i] for i, col in enumerate(cols))
+             - pulp.lpSum(penalty[cid] * (1 - pulp.lpSum(v)) for cid, v in covered_expr.items()))
+    for vid, vars_ in by_vessel.items():
+        prob += pulp.lpSum(vars_) == 1
+    for cid, vars_ in covered_expr.items():
+        if vars_:
+            prob += pulp.lpSum(vars_) <= 1
+    if slot_capacity is not None:
+        by_slot = {}
+        for i, col in enumerate(cols):
+            spot = options_by_vessel[col[0]][col[1]]["spot"]
+            if spot is not None and spot.get("slot") is not None:
+                by_slot.setdefault(spot["slot"], []).append(y[i])
+        for slot, vars_ in by_slot.items():
+            prob += pulp.lpSum(vars_) <= slot_capacity - (slots_used or {}).get(slot, 0)
     prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    if pulp.LpStatus[prob.status] != "Optimal":
+        raise RuntimeError(f"MILP not solved to optimality: {pulp.LpStatus[prob.status]}")
 
-    assignments = []
-    unassigned  = []
-    assigned_ids = set()
-
-    for c in cargoes:
-        assigned = False
-        for v in vessels:
-            if pulp.value(x[(c["id"], v["id"])]) == 1:
-                assignments.append({"cargo_id": c["id"], "vessel_id": v["id"]})
-                assigned_ids.add(c["id"])
-                assigned = True
-                break
-        if not assigned:
-            unassigned.append({"cargo_id": c["id"], "reason": "no feasible assignment (MILP)"})
-
-    return {"assignments": assignments, "unassigned": unassigned}
+    choice, covered = {}, set()
+    for i, col in enumerate(cols):
+        if pulp.value(y[i]) > 0.5:
+            vid, oi, cov, value, chain = col
+            choice[vid] = {"spot": options_by_vessel[vid][oi]["spot"], "chain": chain, "value": value}
+            covered |= cov
+    objective = (sum(ch["value"] for ch in choice.values())   # recomputed: pulp gives None for an all-zero objective
+                 - sum(p for cid, p in penalty.items() if cid not in covered))
+    return choice, covered, objective
 
 
-# ---------------------------------------------------------------------------
-# Solver 3 — MILP, net margin (Phase 2)
-# ---------------------------------------------------------------------------
-
-def assign_cargoes_milp_margin(cargoes, vessels, terminals, closed_chokepoints=None, market_snapshot=None):
-    """
-    Maximizes total net margin — chooses vessel AND destination together.
-    The vessel that's individually best for one cargo might be better
-    reserved for another cargo elsewhere in the fleet; this is exactly what
-    a joint objective captures and a per-cargo-then-per-vessel approach
-    can't.
-    """
-    import pulp
-
-    terminals_by_id = {t["id"]: t for t in terminals}
-    if market_snapshot is None:
-        market_snapshot = get_market_snapshot()   # one fetch for the whole batch
-
-    feasible = {}
-    margin   = {}
-    destination = {}
-    reasons_by_cargo = {c["id"]: [] for c in cargoes}
-
-    for c in cargoes:
-        for v in vessels:
-            ok, margin_usd, dest_id, reason = _margin_for_pair(
-                c, v, terminals_by_id, closed_chokepoints, market_snapshot)
-            feasible[(c["id"], v["id"])] = ok
-            if ok:
-                margin[(c["id"], v["id"])] = margin_usd
-                destination[(c["id"], v["id"])] = dest_id
-            else:
-                reasons_by_cargo[c["id"]].append(f"{v['id']}: {reason}")
-
-    x = {
-        (c["id"], v["id"]): pulp.LpVariable(f"x_{c['id']}_{v['id']}", cat="Binary")
-        for c in cargoes for v in vessels
-    }
-
-    prob = pulp.LpProblem("cargo_vessel_destination_assignment", pulp.LpMaximize)
-    prob += pulp.lpSum(
-        margin[(c["id"], v["id"])] * x[(c["id"], v["id"])]
-        for c in cargoes for v in vessels
-        if feasible[(c["id"], v["id"])]
-    )
-
-    for c in cargoes:
-        prob += pulp.lpSum(x[(c["id"], v["id"])] for v in vessels) <= 1
+def unserved_reason(builder, vessels, cargo):
+    reasons = []
     for v in vessels:
-        prob += pulp.lpSum(x[(c["id"], v["id"])] for c in cargoes) <= 1
-    for c in cargoes:
-        for v in vessels:
-            if not feasible[(c["id"], v["id"])]:
-                prob += x[(c["id"], v["id"])] == 0
-
-    prob.solve(pulp.PULP_CBC_CMD(msg=0))
-
-    assignments  = []
-    unassigned   = []
-    assigned_ids = set()
-
-    for c in cargoes:
-        assigned = False
-        for v in vessels:
-            if feasible[(c["id"], v["id"])] and pulp.value(x[(c["id"], v["id"])]) == 1:
-                assignments.append({"cargo_id": c["id"], "vessel_id": v["id"]})
-                assigned_ids.add(c["id"])
-                assigned = True
-                break
-        if not assigned:
-            feasible_vessels = [v["id"] for v in vessels if feasible[(c["id"], v["id"])]]
-            if feasible_vessels:
-                reason = (f"Not the most profitable use of the fleet today: {', '.join(feasible_vessels)} "
-                          f"could carry this cargo, but the fleet earns more using them on higher-margin "
-                          f"cargoes instead.")
-            else:
-                reason = "; ".join(reasons_by_cargo[c["id"]]) or "no vessels"
-            unassigned.append({"cargo_id": c["id"], "reason": reason})
-
-    return {"assignments": assignments, "unassigned": unassigned}
+        why = builder.why_not(v, start_state(v), cargo)
+        if not why:
+            return ("the fleet is fully committed on other contracts around this laycan; "
+                    "paying non-delivery damages is the cheaper option")
+        reasons.append(f"{v['id']}: {'; '.join(why)}")
+    return "no vessel can lift it — " + " | ".join(reasons)
 
 
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
+def schedule_contracts(cargoes, vessels, terminals, closed=None, outages=None, as_of=SIM_START_DATE):
+    """
+    The contract programme alone, planned on day 0 — what the fleet must do
+    to lift every firm cargo, with no spot trading.
 
-def assign_cargoes(cargoes, vessels, terminals, closed_chokepoints=None):
-    """Uses the net-margin MILP if PuLP available, priority-based greedy otherwise."""
-    try:
-        import pulp
-        return assign_cargoes_milp_margin(cargoes, vessels, terminals, closed_chokepoints)
-    except ImportError:
-        return assign_cargoes_greedy(cargoes, vessels, terminals, closed_chokepoints)
+    Returns {"chains": {vessel_id: [margin, ...]}, "unassigned": [{cargo_id, reason}],
+             "penalty_usd", "objective"}.
+    """
+    terminals_by_id = {t["id"]: t for t in terminals}
+    builder = ChainBuilder(cargoes, terminals_by_id, as_of, closed, outages)
+    options = {v["id"]: [{"value_before": 0.0, "spot": None, "chains": builder.chains(v, start_state(v))}]
+               for v in vessels}
+    choice, covered, objective = solve(options, cargoes)
+    unassigned = [{"cargo_id": c["id"], "reason": unserved_reason(builder, vessels, c)}
+                  for c in cargoes if c["id"] not in covered]
+    return {"chains": {vid: ch["chain"] for vid, ch in choice.items()}, "unassigned": unassigned,
+            "penalty_usd": sum(c["volume_mmbtu"] * NON_DELIVERY_PENALTY_USD_MMBTU
+                               for c in cargoes if c["id"] not in covered),
+            "objective": objective}
 
 
 # ---------------------------------------------------------------------------
@@ -314,67 +210,52 @@ def assign_cargoes(cargoes, vessels, terminals, closed_chokepoints=None):
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    from data.cargoes    import CARGOES
-    from data.vessels    import VESSELS
-    from data.terminals  import TERMINALS
-    from core.pnl        import enrich_assignments_with_pnl
+    import itertools
+    import time
+    from data.cargoes   import CARGOES
+    from data.vessels   import VESSELS
+    from data.terminals import TERMINALS
+    from config import BASELINE_CLOSED_CHOKEPOINTS
 
     print("=== core/optimizer.py ===\n")
+    t0 = time.time()
+    s = schedule_contracts(CARGOES, VESSELS, TERMINALS)
+    print(f"-- Contract programme, {len(CARGOES)} cargoes, {len(VESSELS)} vessels ({time.time() - t0:.1f}s) --")
+    for vid, chain in s["chains"].items():
+        legs = " -> ".join(f"{m['cargo_id']}@{m['destination_id']}" for m in chain) or "(free for spot)"
+        print(f"  {vid:<15} {legs}")
+    for u in s["unassigned"]:
+        print(f"  UNSERVED {u['cargo_id']}: {u['reason'][:140]}")
+    total = sum(m["net_margin_usd"] for ch in s["chains"].values() for m in ch)
+    print(f"  contract margin ${total/1e6:,.2f}M, damages ${s['penalty_usd']/1e6:,.2f}M")
+    assert not s["unassigned"], "the base fleet must lift every firm contract"
 
-    cargoes_by_id = {c["id"]: c for c in CARGOES}
+    for vid, chain in s["chains"].items():          # a vessel is free before its next voyage starts
+        for a, b in zip(chain, chain[1:]):
+            assert a["plan"]["discharge_end"] <= b["plan"]["ballast_depart"], f"{vid}: overlapping voyages"
 
-    # -- Phase 1 (priority-based) vs Phase 2 (margin-based), same data --
-    result_priority = assign_cargoes_milp_priority(CARGOES, VESSELS, TERMINALS)
-    result_margin   = assign_cargoes(CARGOES, VESSELS, TERMINALS)  # margin MILP (PuLP installed)
+    print("\n-- Brute force on a sub-problem (first 6 cargoes, 3 vessels): MILP = enumeration --")
+    sub_c, sub_v = CARGOES[:6], VESSELS[:3]
+    terminals_by_id = {t["id"]: t for t in TERMINALS}
+    builder = ChainBuilder(sub_c, terminals_by_id)
+    per_vessel = [list(builder.chains(v, start_state(v)).items()) for v in sub_v]
+    penalty = {c["id"]: c["volume_mmbtu"] * NON_DELIVERY_PENALTY_USD_MMBTU for c in sub_c}
+    best = -float("inf")
+    for combo in itertools.product(*per_vessel):
+        sets = [k for k, _ in combo]
+        if sum(len(k) for k in sets) != len(set().union(*sets)):
+            continue
+        covered = set().union(*sets)
+        value = sum(v for _, (v, _) in combo) - sum(p for cid, p in penalty.items() if cid not in covered)
+        best = max(best, value)
+    milp = schedule_contracts(sub_c, sub_v, TERMINALS)["objective"]
+    print(f"  enumeration ${best:,.0f}  MILP ${milp:,.0f}")
+    assert abs(best - milp) < 1
 
-    enriched_priority = enrich_assignments_with_pnl(result_priority["assignments"], CARGOES, VESSELS, TERMINALS)
-    enriched_margin    = enrich_assignments_with_pnl(result_margin["assignments"],    CARGOES, VESSELS, TERMINALS)
-
-    margin_by_cargo_priority = {e["cargo_id"]: e for e in enriched_priority if e["feasible"]}
-    margin_by_cargo_margin    = {e["cargo_id"]: e for e in enriched_margin    if e["feasible"]}
-
-    print("-- Priority-based vs margin-based, per cargo --")
-    print(f"  {'CARGO':<10} {'PRIORITY MILP':<38} {'MARGIN MILP':<38} {'CHANGED'}")
-    for cargo in CARGOES:
-        cid = cargo["id"]
-        p = margin_by_cargo_priority.get(cid)
-        m = margin_by_cargo_margin.get(cid)
-        p_desc = f"{p['vessel_id']}->{p['discharge_terminal']} ${p['margin']['net_margin_usd']:,.0f}" if p else "UNASSIGNED"
-        m_desc = f"{m['vessel_id']}->{m['discharge_terminal']} ${m['margin']['net_margin_usd']:,.0f}" if m else "UNASSIGNED"
-        changed = "  <-- CHANGED" if (p is None) != (m is None) or (p and m and p["vessel_id"] != m["vessel_id"]) else ""
-        print(f"  {cid:<10} {p_desc:<38} {m_desc:<38} {changed}")
-
-    print("\n-- High-priority cargoes newly unassigned under margin objective --")
-    newly_unassigned = [
-        cid for cid in margin_by_cargo_priority
-        if cid not in margin_by_cargo_margin and cargoes_by_id[cid]["priority"] >= 8
-    ]
-    if newly_unassigned:
-        for cid in newly_unassigned:
-            print(f"  ! WARNING: {cid} (priority={cargoes_by_id[cid]['priority']}) "
-                  f"was assigned under priority MILP, unassigned under margin MILP")
-    else:
-        print("  none")
-
-    # Every contract in the book is a firm commitment: the base fleet must
-    # cover all of them (one vessel per cargo).
-    assert not result_margin["unassigned"], f"contracts left unserved: {result_margin['unassigned']}"
-    print(f"  OK, all {len(CARGOES)} contracts are served by the fleet")
-
-    total_priority = sum(e["margin"]["net_margin_usd"] for e in enriched_priority if e["feasible"])
-    total_margin    = sum(e["margin"]["net_margin_usd"] for e in enriched_margin    if e["feasible"])
-    gain = total_margin - total_priority
-    gain_pct = (gain / total_priority * 100) if total_priority else 0.0
-
-    print(f"\n  Total margin, priority-based MILP : ${total_priority:,.0f}")
-    print(f"  Total margin, margin-based MILP   : ${total_margin:,.0f}")
-    print(f"  Gain                              : ${gain:,.0f} ({gain_pct:+.1f}%)")
-
-    print("\n-- Disruption: Suez closed (margin-based, default entry point) --")
-    result_suez = assign_cargoes(CARGOES, VESSELS, TERMINALS, closed_chokepoints={"SUEZ"})
-    for a in result_suez["assignments"]:
-        print(f"  {a['cargo_id']:<10} -> {a['vessel_id']}")
-    for u in result_suez["unassigned"]:
-        print(f"  {u['cargo_id']:<10} UNASSIGNED: {u['reason']}")
-
+    print("\n-- Hormuz closed: Qatari cargoes can't leave, damages are owed --")
+    h = schedule_contracts(CARGOES, VESSELS, TERMINALS, closed=set(BASELINE_CLOSED_CHOKEPOINTS) | {"HORMUZ"})
+    unserved = {u["cargo_id"] for u in h["unassigned"]}
+    print(f"  unserved {sorted(unserved)}, damages ${h['penalty_usd']/1e6:,.1f}M")
+    assert all(c["id"] in unserved for c in CARGOES
+               if c["loading_terminal"] == "RAS-LAFFAN" and c["discharge_terminal"] != "AL-ZOUR")
     print("\nOK")

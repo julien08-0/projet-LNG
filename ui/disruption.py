@@ -1,123 +1,107 @@
 # ui/disruption.py
-# Disruption simulator: vessel delay / terminal offline.
-# Shows the fleet-wide $ impact (baseline vs scenario). No business logic
-# lives here — everything comes from core.disruption.simulate_disruption_impact.
-#
-# Doesn't carry enough on its own to justify a standalone nav page — embedded
-# directly (no expander) at the bottom of the "Fleet Management" page via
-# render_disruption(), same pattern as ui/gantt.py's render_gantt_chart().
+# Scenario desk: break something — a vessel, a terminal, a chokepoint —
+# and see what it costs the book in dollars, after the optimizer has
+# re-scheduled the fleet around it. Logic in core/disruption.py.
 
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 import streamlit as st
 import pandas as pd
 
-from data.vessels   import VESSELS
-from data.terminals import TERMINALS
+from config import BASELINE_CLOSED_CHOKEPOINTS, NON_DELIVERY_PENALTY_USD_MMBTU
 from data.cargoes   import CARGOES
-from core.disruption import (
-    apply_terminal_offline_to_cargoes,
-    apply_vessel_delay_to_vessels,
-    simulate_disruption_impact,
-)
+from data.terminals import TERMINALS
+from data.waypoints import CHOKEPOINTS
+from core.disruption import simulate_disruption_impact, apply_vessel_delay_to_vessels
 from ui.fleet_state import get_fleet
-from ui.theme       import inject_theme, hero_metric, STATUS_GOOD, STATUS_CRITICAL
+from ui.theme import inject_theme, hero_metric, fmt_musd, STATUS_GOOD, STATUS_CRITICAL, TEXT_MUTED
+
+CHOKEPOINT_NAMES = {k: v["name"] for k, v in CHOKEPOINTS.items() if v.get("closeable")}
 
 
-def _render_impact_summary(impact):
-    changed_count = sum(1 for d in impact["cargo_diffs"] if d["changed"])
-
-    hero_metric(
-        "$ impact of this scenario",
-        f"${impact['delta_usd']/1e6:+,.1f}M",
-        sublabel=f"({impact['delta_pct']:+.1f}%) · {changed_count} cargo(es) affected",
-        accent=STATUS_GOOD if impact["delta_usd"] >= 0 else STATUS_CRITICAL,
-    )
-
-    col1, col2 = st.columns(2)
-    col1.metric("Baseline fleet margin", f"${impact['baseline']['total_margin_usd']:,.0f}")
-    col2.metric("Scenario fleet margin", f"${impact['scenario']['total_margin_usd']:,.0f}")
-
-    for cargo_id, priority in impact["newly_unassigned_with_priority"]:
-        if priority >= 8:
-            st.error(f"**HIGH PRIORITY** cargo **{cargo_id}** (priority={priority}) "
-                     f"becomes UNASSIGNED under this scenario")
-        else:
-            st.warning(f"**{cargo_id}** (priority={priority}) becomes UNASSIGNED under this scenario")
+@st.cache_data(show_spinner="Re-optimizing the fleet under the scenario…")
+def _impact(vessels, scenario_vessels, closed, outages):
+    return simulate_disruption_impact(
+        CARGOES, vessels, TERMINALS, scenario_vessels=scenario_vessels,
+        scenario_closed_chokepoints=None if closed is None else set(closed), scenario_outages=outages)
 
 
-def _render_cargo_diff_table(impact):
-    rows = [d for d in impact["cargo_diffs"] if d["changed"]]
-    if not rows:
-        st.success("No change in assignment, destination or margin for this scenario.")
-        return
+def _scenario_inputs(fleet):
+    kind = st.radio("Scenario", ["Chokepoint", "Vessel delay", "Terminal outage"], horizontal=True)
+    if kind == "Vessel delay":
+        c1, c2 = st.columns(2)
+        vid = c1.selectbox("Vessel", [v["id"] for v in fleet])
+        hours = c2.slider("Delay (hours)", 12, 240, 72, step=12)
+        return f"{vid} delayed {hours}h", apply_vessel_delay_to_vessels(fleet, vid, hours), None, None
+    if kind == "Terminal outage":
+        c1, c2, c3 = st.columns(3)
+        tid = c1.selectbox("Terminal", [t["id"] for t in TERMINALS],
+                           format_func=lambda t: next(x["name"] for x in TERMINALS if x["id"] == t))
+        start = c2.date_input("Offline from", value=date(2025, 3, 1))
+        end = c3.date_input("Back online", value=date(2025, 3, 8))
+        if end <= start:
+            st.warning("The outage must end after it starts.")
+            return None
+        window = (datetime.combine(start, time()).isoformat(timespec="minutes"),
+                  datetime.combine(end, time()).isoformat(timespec="minutes"))
+        return f"{tid} offline {start:%d %b} → {end:%d %b}", None, None, {tid: [window]}
 
-    compact = pd.DataFrame(rows)[["cargo_id", "priority", "scenario_vessel",
-                                   "scenario_destination", "margin_delta_usd"]]
-    compact = compact.rename(columns={
-        "cargo_id": "Cargo", "priority": "Priority", "scenario_vessel": "Vessel now",
-        "scenario_destination": "Destination now", "margin_delta_usd": "Margin delta ($)",
-    })
-    st.dataframe(compact, use_container_width=True, hide_index=True)
-
-    with st.expander("Compare against baseline (before the scenario)"):
-        full = pd.DataFrame(rows)[[
-            "cargo_id", "priority",
-            "baseline_vessel", "baseline_destination", "baseline_margin_usd",
-            "scenario_vessel", "scenario_destination", "scenario_margin_usd",
-            "margin_delta_usd",
-        ]]
-        st.dataframe(full, use_container_width=True, hide_index=True)
+    base = set(BASELINE_CLOSED_CHOKEPOINTS)
+    closed = st.multiselect(
+        "Closed chokepoints", list(CHOKEPOINT_NAMES), default=sorted(base), format_func=CHOKEPOINT_NAMES.get,
+        help="The base case already has Bab-el-Mandeb closed (Red Sea attacks, 2024-25): Qatar → Europe "
+             "goes round the Cape. Remove it to price a reopening; add Hormuz or Panama to price a closure.")
+    if set(closed) == base:
+        st.info("This is the base case — add or remove a chokepoint to build a scenario.")
+        return None
+    label = ("Closed: " + ", ".join(CHOKEPOINT_NAMES[c] for c in closed)) if closed else "All chokepoints open"
+    return label, None, tuple(sorted(closed)), None
 
 
 def render_disruption():
-    """Draws the disruption-simulator tabs (vessel delay / terminal offline).
-    No title/theme injection — meant to be embedded inside another page's
-    layout (the "Fleet Management" page)."""
-    st.caption("Impact on fleet-wide net margin, before vs after the scenario.")
-
-    VESSELS = get_fleet()
-
-    tab_vessel, tab_terminal = st.tabs(["Vessel delay", "Terminal offline"])
-
-    with tab_vessel:
-        vessel_id = st.selectbox("Vessel", [v["id"] for v in VESSELS], key="disr_vessel")
-        delay_hours = st.slider("Delay (hours)", 0, 240, 72, step=6, key="disr_vessel_delay")
-
-        delayed_vessels = apply_vessel_delay_to_vessels(VESSELS, vessel_id, delay_hours)
-        impact = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS, scenario_vessels=delayed_vessels)
-        _render_impact_summary(impact)
-        _render_cargo_diff_table(impact)
-
-    with tab_terminal:
-        terminal_id = st.selectbox("Terminal", [t["id"] for t in TERMINALS], key="disr_terminal")
-        col1, col2 = st.columns(2)
-        offline_start = col1.date_input("Offline from", value=date(2025, 3, 1), key="disr_offline_start")
-        offline_end   = col2.date_input("Offline until", value=date(2025, 3, 4), key="disr_offline_end")
-
-        terminal = next(t for t in TERMINALS if t["id"] == terminal_id)
-        offline_start_iso = datetime.combine(offline_start, datetime.min.time()).isoformat(timespec="minutes")
-        offline_end_iso   = datetime.combine(offline_end,   datetime.min.time()).isoformat(timespec="minutes")
-
-        transform = apply_terminal_offline_to_cargoes(terminal, CARGOES, offline_start_iso, offline_end_iso)
-        if transform["dropped"]:
-            st.error(f"{len(transform['dropped'])} cargo(es) entirely unservable: "
-                     f"{', '.join(d['cargo_id'] for d in transform['dropped'])}")
-        if transform["destination_removed"]:
-            st.info(f"{len(transform['destination_removed'])} DES cargo(es) lost one destination "
-                     f"option but remain servable: "
-                     f"{', '.join(d['cargo_id'] for d in transform['destination_removed'])}")
-
-        impact = simulate_disruption_impact(CARGOES, VESSELS, TERMINALS, scenario_cargoes=transform["cargoes"])
-        _render_impact_summary(impact)
-        _render_cargo_diff_table(impact)
-
-
-if __name__ == "__main__":
     inject_theme()
-    st.title("Disruption Simulator (standalone preview)")
-    render_disruption()
+    st.title("Disruption Scenarios")
+    st.caption("Each scenario re-runs the MILP and the P&L on the same decision date, so the delta is the "
+               f"disruption alone. A contract no vessel can lift any more costs ${NON_DELIVERY_PENALTY_USD_MMBTU:.2f}"
+               "/mmBtu in non-delivery damages.")
+    fleet = get_fleet()
+    inputs = _scenario_inputs(fleet)
+    if inputs is None:
+        return
+    label, scenario_vessels, closed, outages = inputs
+    impact = _impact(fleet, scenario_vessels, closed, outages)
+
+    delta = impact["delta_usd"]
+    hero_metric(f"Book value impact — {label}", fmt_musd(delta, signed=True),
+                f"{fmt_musd(impact['baseline']['book_value_usd'])} → {fmt_musd(impact['scenario']['book_value_usd'])}",
+                accent=STATUS_CRITICAL if delta < -1 else (STATUS_GOOD if delta > 1 else None))
+
+    lost = [d for d in impact["cargo_diffs"] if d["baseline_vessel"] and not d["scenario_vessel"]]
+    for d in lost:
+        reason = next((u["reason"] for u in impact["scenario"]["unassigned"] if u["cargo_id"] == d["cargo_id"]), "")
+        own = [r for r in reason.split(" | ") if d["baseline_vessel"] in r]     # why its own vessel can't any more
+        reason = own[0].split("— ")[-1] if own else reason
+        st.error(f"🔴 **{d['cargo_id']}** can no longer be lifted — {reason}. "
+                 f"Damages {fmt_musd(-d['scenario_value_usd'])}.")
+
+    changed = [d for d in impact["cargo_diffs"] if d["changed"]]
+    if not changed:
+        st.success("No cargo is affected: the fleet absorbs this scenario without changing the schedule.")
+        return
+    rows = [{
+        "Cargo":       d["cargo_id"],
+        "Base":        f"{d['baseline_vessel'] or '—'} → {d['baseline_destination'] or 'unserved'}",
+        "Scenario":    f"{d['scenario_vessel'] or '—'} → {d['scenario_destination'] or 'unserved'}",
+        "Route":       d["scenario_via"] or "—",
+        "Base $M":     round(d["baseline_value_usd"] / 1e6, 2),
+        "Scenario $M": round(d["scenario_value_usd"] / 1e6, 2),
+        "Δ $M":        round(d["delta_usd"] / 1e6, 2),
+    } for d in changed]
+    st.subheader("What changes")
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    st.caption("A re-assignment can raise one cargo's margin (e.g. a closer ship freed up) while another "
+               "contract is lost — the book total is what the desk reports.")

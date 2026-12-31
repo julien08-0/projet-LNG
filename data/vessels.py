@@ -75,6 +75,32 @@ VESSELS = [
         "current_heel_m3":  7_950,
         "status":           "available",
     },
+    {
+        "id":               "VESSEL-MEGI-01",
+        "vessel_class":     "MEGI",
+        "capacity_m3":      174_000,
+        "current_lat":      29.73,
+        "current_lon":     -93.87,
+        "current_position": "Sabine Pass",
+        "available_from":   "2025-03-04T00:00",
+        "laden_speed_knots":   17.5,
+        "ballast_speed_knots": 18.0,
+        "current_heel_m3":  5_220,
+        "status":           "available",
+    },
+    {
+        "id":               "VESSEL-MEGI-02",
+        "vessel_class":     "MEGI",
+        "capacity_m3":      174_000,
+        "current_lat":      35.31,
+        "current_lon":     139.84,
+        "current_position": "Futtsu",
+        "available_from":   "2025-03-06T00:00",
+        "laden_speed_knots":   17.5,
+        "ballast_speed_knots": 18.0,
+        "current_heel_m3":  5_220,
+        "status":           "available",
+    },
 ]
 
 

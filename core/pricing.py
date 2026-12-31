@@ -1,168 +1,136 @@
 # core/pricing.py
-# Contract price formulas: price = slope x average(index over a period) + constant.
+# Contract price formulas: price = slope x index value for the period + constant.
 #
-# Every formula is evaluated twice:
-#   estimate : as seen on the decision date (as_of). Closes published up to
-#              as_of are used as-is; any day of the averaging period after
-#              as_of is assumed to stay at the last known close — the same
-#              "price doesn't move" first approximation as core/spot.py.
-#   realized : with the real closes over the whole period — what the
-#              contract actually paid once the period is over.
+# Every price leg is evaluated twice:
+#   estimate : as known on the decision date (as_of) — a contract month's
+#              forward price that day (core/market.contract_price), or for
+#              an average, the closes known so far with the remaining days
+#              held at the last known close.
+#   realized : what the leg actually paid — the contract's final
+#              settlement, the full average, or the price on arrival.
+# The gap is the market risk the leg carried, and it depends on the
+# formula, not just the market: a Brent average lagged 3 months is often
+# fully known when deciding, a delivery-month hub contract is not.
 #
-# The gap is the market risk the contract carries. It depends on the
-# formula, not just on the market: a 3-month-lagged oil-indexed price is
-# often fully known at decision time (zero surprise), while a
-# delivery-month hub average is mostly still in the future.
+# Each leg also reports its EXPOSURE: how much its price moves for a $1
+# move in each index contract still open on as_of (core/risk.py builds the
+# book's exposure ladder from these).
 #
-# Formula shape and period names: see config.py ("Contract pricing formulas").
+# Formula shape and period names: config.py ("Contract pricing formulas").
 
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from datetime import date, timedelta
+from datetime import timedelta
 
-from config import TERMINAL_PRICE_MARKER
-from core.market import get_price_on, load_market_history, _to_date
+from config import TERMINAL_MARKET
+from core.market import (contract_price, contract_expiry, front_contract, average_close, month_start,
+                         shift_months, _to_date, MarketDataError)
+
+MONTH_PERIODS   = {"delivery_month", "loading_month"}
+AVERAGE_PERIODS = {"3m_before_delivery", "3m_before_loading"}
 
 PERIOD_LABEL = {
-    "delivery_month":     "delivery-month avg",
-    "loading_month":      "loading-month avg",
+    "delivery_month":     "delivery-month contract",
+    "loading_month":      "loading-month contract",
     "3m_before_delivery": "3-month avg before delivery",
     "3m_before_loading":  "3-month avg before loading",
-    "arrival_day":        "close on arrival day",
+    "arrival":            "prompt contract on arrival",
 }
-
 INDEX_LABEL = {"JKM": "JKM", "TTF": "TTF", "HH": "HH", "BRENT": "Brent"}
 
 
-def _month_start(d):
-    return date(d.year, d.month, 1)
+def hub_sale_formula(destination_id):
+    """Formula for a cargo sold at the destination's hub on arrival
+    (config.TERMINAL_MARKET: hub + locational basis)."""
+    if destination_id not in TERMINAL_MARKET:
+        raise ValueError(f"{destination_id} is not a hub-priced market")
+    m = TERMINAL_MARKET[destination_id]
+    return {"index": m["hub"], "slope": 1.0, "constant": m["basis_usd_mmbtu"], "period": "arrival"}
 
 
-def _shift_months(d, months):
-    """First day of the month `months` away from d's month."""
-    total = d.year * 12 + (d.month - 1) + months
-    return date(total // 12, total % 12 + 1, 1)
-
-
-def pricing_window(period, cargo, arrival_date):
-    """(first_day, last_day) of the averaging period, both inclusive."""
-    delivery = _to_date(cargo["delivery_window_start"])
-    loading  = _to_date(cargo["laycan_start"])
-
-    if period == "arrival_day":
-        d = _to_date(arrival_date)
-        return d, d
-    if period == "delivery_month":
-        return _month_start(delivery), _shift_months(delivery, 1) - timedelta(days=1)
-    if period == "loading_month":
-        return _month_start(loading), _shift_months(loading, 1) - timedelta(days=1)
-    if period == "3m_before_delivery":
-        return _shift_months(delivery, -3), _month_start(delivery) - timedelta(days=1)
-    if period == "3m_before_loading":
-        return _shift_months(loading, -3), _month_start(loading) - timedelta(days=1)
-    raise ValueError(f"unknown pricing period: {period}")
-
-
-def _averaging_days(start, end):
-    """Business days (Mon-Fri) in the window — the days an index publishes.
-    A single-day window (arrival_day) keeps its date even on a weekend; the
-    close carried forward from the previous trading day is used."""
-    if start == end:
-        return [start]
-    days, d = [], start
-    while d <= end:
-        if d.weekday() < 5:
-            days.append(d)
-        d += timedelta(days=1)
-    return days
-
-
-def average_index(index, start, end, as_of=None, history=None):
-    """
-    Average of `index` over [start, end]. With as_of, any day after as_of
-    uses the close known on as_of instead (no look-ahead). Returns None if
-    the history doesn't cover a needed day.
-    """
-    if history is None:
-        history = load_market_history()
-    as_of = _to_date(as_of) if as_of is not None else None
-
-    prices = []
-    for d in _averaging_days(start, end):
-        lookup = d if as_of is None or d <= as_of else as_of
-        p = get_price_on(index, lookup, history)
-        if p is None:
-            return None
-        prices.append(p["price"])
-    return sum(prices) / len(prices)
-
-
-def resolve_index(formula, destination_id):
-    if formula["index"] == "DESTINATION":
-        return TERMINAL_PRICE_MARKER[destination_id]
-    return formula["index"]
-
-
-def formula_text(formula, destination_id=None):
-    """Human-readable formula, e.g. '12.8% x Brent (3-month avg before delivery) + $0.50'."""
-    if formula["index"] == "DESTINATION":
-        label = (f"{INDEX_LABEL[resolve_index(formula, destination_id)]} (destination hub)"
-                 if destination_id else "Destination hub")
-    else:
-        label = INDEX_LABEL[formula["index"]]
-
+def formula_text(formula):
+    """Human-readable formula, e.g. '12.2% × Brent (3-month avg before delivery) + $0.30'."""
+    label = INDEX_LABEL[formula["index"]]
     slope, constant = formula["slope"], formula["constant"]
-    # Oil indexation is always quoted as a % of Brent, even at 100%.
-    if formula["index"] == "BRENT" or abs(slope - 1.0) > 1e-9:
-        core = f"{slope * 100:g}% × {label}"
-    else:
-        core = label
+    core = f"{slope * 100:g}% × {label}" if formula["index"] == "BRENT" or abs(slope - 1.0) > 1e-9 else label
     text = f"{core} ({PERIOD_LABEL[formula['period']]})"
-    if constant > 0:
+    if constant > 1e-9:
         text += f" + ${constant:.2f}"
-    elif constant < 0:
+    elif constant < -1e-9:
         text += f" − ${-constant:.2f}"
     return text
 
 
-def _fallback_index_price(index, market_snapshot):
-    entry = (market_snapshot or {}).get(index)
-    if entry is None:
-        return None
-    return entry.get("price_usd_mmbtu", entry.get("price_usd_bbl"))
+def _average_window(period, cargo):
+    anchor = cargo["delivery_window_start"] if period == "3m_before_delivery" else cargo["laycan_start"]
+    first = month_start(_to_date(anchor))
+    return shift_months(first, -3), first - timedelta(days=1)
 
 
-def price_formula(formula, cargo, destination_id, arrival_date, as_of,
-                  market_snapshot=None, history=None):
+def _business_days(start, end):
+    d, out = start, []
+    while d <= end:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def price_leg(formula, cargo, arrival_date, as_of, history=None):
     """
-    Evaluate one formula for one cargo delivered to destination_id.
+    Evaluate one formula for one cargo arriving on arrival_date, decided on as_of.
 
-    Returns {"index", "text", "window": (start, end), "estimate", "realized"}
-    in $/mmBtu. If the history doesn't cover the estimate, it falls back to
-    the flat market_snapshot price for that index (config.py fallback);
-    realized is None whenever the real closes for the whole window aren't
-    available.
+    Returns {"index", "text", "basis" (what the leg is priced on),
+             "estimate", "realized" (None if not yet knowable from the history),
+             "status" ("settled" | "traded" | "extrapolated" | "averaging" | "known"),
+             "exposure": [{"index", "contract", "weight"}]}   # $ per $1 index move
     """
-    index = resolve_index(formula, destination_id)
-    start, end = pricing_window(formula["period"], cargo, arrival_date)
+    idx, slope, const, period = formula["index"], formula["slope"], formula["constant"], formula["period"]
+    as_of = _to_date(as_of)
 
-    est_avg  = average_index(index, start, end, as_of=as_of, history=history)
-    real_avg = average_index(index, start, end, as_of=None, history=history)
-    if est_avg is None:
-        est_avg = _fallback_index_price(index, market_snapshot)
+    def apply(x):
+        return None if x is None else round(slope * x + const, 4)
 
-    def apply(avg):
-        return None if avg is None else round(formula["slope"] * avg + formula["constant"], 3)
+    if period in MONTH_PERIODS or period == "arrival":
+        if period == "arrival":
+            arrival = _to_date(arrival_date)
+            contract = front_contract(idx, arrival)
+            settle_on = arrival
+        else:
+            anchor = cargo["delivery_window_start"] if period == "delivery_month" else cargo["laycan_start"]
+            contract = month_start(_to_date(anchor))
+            settle_on = contract_expiry(idx, contract)
+        est = contract_price(idx, contract, as_of, history)
+        try:
+            real = contract_price(idx, contract, settle_on, history)["price"]
+        except MarketDataError:
+            real = None
+        exposure = [] if est["status"] == "settled" else [{"index": idx, "contract": contract, "weight": slope}]
+        return {"index": idx, "text": formula_text(formula), "basis": f"{idx} {contract:%b-%y}",
+                "estimate": apply(est["price"]), "realized": apply(real), "status": est["status"],
+                "exposure": exposure}
 
-    return {
-        "index":    index,
-        "text":     formula_text(formula, destination_id),
-        "window":   (start, end),
-        "estimate": apply(est_avg),
-        "realized": apply(real_avg),
-    }
+    if period in AVERAGE_PERIODS:
+        start, end = _average_window(period, cargo)
+        days = _business_days(start, end)
+        est = average_close(idx, start, end, as_of=as_of, history=history)
+        try:
+            real = average_close(idx, start, end, history=history)
+        except MarketDataError:
+            real = None
+        open_days = [d for d in days if d > as_of]
+        exposure = {}
+        for d in open_days:
+            m = month_start(d)
+            exposure[m] = exposure.get(m, 0.0) + slope / len(days)
+        status = "known" if not open_days else "averaging"
+        return {"index": idx, "text": formula_text(formula), "basis": f"{idx} avg {start:%b-%y}–{end:%b-%y}",
+                "estimate": apply(est), "realized": apply(real), "status": status,
+                "exposure": [{"index": idx, "contract": m, "weight": w} for m, w in sorted(exposure.items())]}
+
+    raise ValueError(f"unknown pricing period: {period}")
 
 
 # ---------------------------------------------------------------------------
@@ -170,68 +138,58 @@ def price_formula(formula, cargo, destination_id, arrival_date, as_of,
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    from config import SIM_START_DATE, SUPPLY_PRICING_BY_TERMINAL, DEFAULT_SALE_PRICING
+    from datetime import date
+    from config import SIM_START_DATE, SUPPLY_PRICING_BY_TERMINAL
     from data.cargoes import CARGOES
+    from core.market import load_market_history
 
     print("=== core/pricing.py ===")
     as_of = _to_date(SIM_START_DATE)
     history = load_market_history()
-    cargo = {"delivery_window_start": "2025-03-24T00:00", "laycan_start": "2025-03-02T00:00"}
+    cargo = {"delivery_window_start": "2025-04-02T00:00", "laycan_start": "2025-03-05T00:00"}
 
-    print("\n-- Averaging windows (delivery 2025-03-24, loading 2025-03-02) --")
-    expected = {
-        "delivery_month":     (date(2025, 3, 1),  date(2025, 3, 31)),
-        "loading_month":      (date(2025, 3, 1),  date(2025, 3, 31)),
-        "3m_before_delivery": (date(2024, 12, 1), date(2025, 2, 28)),
-        "3m_before_loading":  (date(2024, 12, 1), date(2025, 2, 28)),
-        "arrival_day":        (date(2025, 3, 20), date(2025, 3, 20)),
-    }
-    for period, window in expected.items():
-        got = pricing_window(period, cargo, "2025-03-20")
-        print(f"  {period:<20} {got[0]} -> {got[1]}")
-        assert got == window, f"{period}: {got} != {window}"
-    assert pricing_window("delivery_month", {"delivery_window_start": "2025-01-15", "laycan_start": "2025-01-01"},
-                          None) == (date(2025, 1, 1), date(2025, 1, 31))
-    assert pricing_window("3m_before_loading", {"delivery_window_start": "2025-02-01", "laycan_start": "2025-02-10"},
-                          None) == (date(2024, 11, 1), date(2025, 1, 31))
+    print("\n-- Oil-indexed, 3-month lag: fully known at decision -> no exposure, estimate == realized --")
+    oil = {"index": "BRENT", "slope": 0.122, "constant": 0.30, "period": "3m_before_loading"}
+    p = price_leg(oil, cargo, None, as_of, history)
+    print(f"  {p['text']}: estimate ${p['estimate']} / realized ${p['realized']} [{p['status']}]")
+    assert p["estimate"] == p["realized"] and p["exposure"] == [] and p["status"] == "known"
 
-    print("\n-- Oil-indexed, 3-month lag: fully known at decision time -> estimate == realized --")
-    oil = {"index": "BRENT", "slope": 0.128, "constant": 0.50, "period": "3m_before_delivery"}
-    p = price_formula(oil, cargo, "FUTTSU", "2025-03-20", as_of, history=history)
-    print(f"  {p['text']}: estimate ${p['estimate']} / realized ${p['realized']}")
-    assert p["estimate"] is not None and p["estimate"] == p["realized"]
+    print("\n-- 3-month lag still averaging: exposure = slope x share of open days --")
+    p = price_leg({**oil, "period": "3m_before_delivery"}, cargo, None, as_of, history)
+    total = sum(e["weight"] for e in p["exposure"])
+    months = ", ".join(e["contract"].strftime("%b") for e in p["exposure"])
+    print(f"  {p['text']}: {p['status']}, Brent exposure {total:.4f} $/mmBtu per $/bbl ({months})")
+    assert p["status"] == "averaging" and 0 < total < 0.122
 
-    print("\n-- Hub delivery-month average: mostly in the future -> estimate != realized --")
-    ttf = {"index": "TTF", "slope": 1.0, "constant": 0.0, "period": "delivery_month"}
-    p = price_formula(ttf, cargo, "ZEEBRUGGE", "2025-03-20", as_of, history=history)
-    flat = get_price_on("TTF", as_of, history)["price"]
-    print(f"  {p['text']}: estimate ${p['estimate']} (= last known close ${flat}) / realized ${p['realized']}")
-    assert abs(p["estimate"] - flat) < 0.001, "the whole March window is after as_of -> estimate = last known close"
-    assert p["realized"] != p["estimate"]
+    print("\n-- Delivery-month hub contract: traded forward at decision, final settlement realized --")
+    ttf = {"index": "TTF", "slope": 1.0, "constant": -0.40, "period": "delivery_month"}
+    p = price_leg(ttf, cargo, None, as_of, history)
+    print(f"  {p['text']}: {p['basis']} {p['status']} ${p['estimate']} -> settled ${p['realized']}")
+    assert p["status"] == "traded" and p["exposure"][0]["weight"] == 1.0 and p["realized"] != p["estimate"]
+
+    print("\n-- Loading-month HH already settled on the decision date: no surprise --")
+    p = price_leg(SUPPLY_PRICING_BY_TERMINAL["SABINE-PASS"], {**cargo, "laycan_start": "2025-03-05"}, None, as_of, history)
+    print(f"  {p['text']}: {p['basis']} {p['status']} ${p['estimate']} -> ${p['realized']}")
+    assert p["status"] == "settled" and p["estimate"] == p["realized"] and not p["exposure"]
+
+    print("\n-- Hub sale on arrival: the prompt contract on the arrival date --")
+    p = price_leg(hub_sale_formula("FUTTSU"), cargo, "2025-04-10", as_of, history)
+    print(f"  {p['text']}: {p['basis']} {p['status']} ${p['estimate']} -> ${p['realized']} on arrival")
+    assert p["basis"] == "JKM May-25" and p["status"] == "extrapolated"
 
     print("\n-- No look-ahead: corrupting every close after the decision date leaves estimates unchanged --")
-    corrupted = {}
-    for col, (dates, values) in history.items():
-        corrupted[col] = (dates, [999.0 if d > as_of else v for d, v in zip(dates, values)])
-    for formula in [oil, ttf, SUPPLY_PRICING_BY_TERMINAL["SABINE-PASS"], DEFAULT_SALE_PRICING]:
-        clean = price_formula(formula, cargo, "FUTTSU", "2025-03-20", as_of, history=history)
-        dirty = price_formula(formula, cargo, "FUTTSU", "2025-03-20", as_of, history=corrupted)
-        assert clean["estimate"] == dirty["estimate"], f"look-ahead leak in {formula}"
-        print(f"  OK  {clean['text']:<55} estimate ${clean['estimate']}")
+    corrupted = {col: (dates, [999.0 if d > as_of else v for d, v in zip(dates, values)])
+                 for col, (dates, values) in history.items()}
+    for f in [oil, ttf, SUPPLY_PRICING_BY_TERMINAL["SABINE-PASS"], hub_sale_formula("GATE-ROTTERDAM")]:
+        clean = price_leg(f, cargo, "2025-04-10", as_of, history)
+        dirty = price_leg(f, cargo, "2025-04-10", as_of, corrupted)
+        assert clean["estimate"] == dirty["estimate"], f"look-ahead leak in {f}"
+        print(f"  OK  {clean['text']:<52} estimate ${clean['estimate']}")
 
-    print("\n-- Outside the history -> estimate falls back to the snapshot price, realized is None --")
-    far = {"delivery_window_start": "2030-06-01", "laycan_start": "2030-05-01"}
-    p = price_formula(ttf, far, "ZEEBRUGGE", "2030-06-10", "2030-05-01",
-                      market_snapshot={"TTF": {"price_usd_mmbtu": 12.0}}, history=history)
-    assert p["estimate"] == 12.0 and p["realized"] is None
-    print("  OK, estimate $12.0 (fallback), realized None")
-
-    print("\n-- Formulas of the contract book --")
+    print("\n-- Contract book formulas --")
     for c in CARGOES:
-        sale = c.get("sale_pricing", DEFAULT_SALE_PRICING)
-        purchase = c.get("purchase_pricing", SUPPLY_PRICING_BY_TERMINAL.get(c["loading_terminal"]))
-        dest = c["discharge_terminal"] or "(destination hub)"
-        print(f"  {c['id']:<8} buy  {formula_text(purchase)}")
-        print(f"  {'':<8} sell {formula_text(sale)}  -> {dest}")
-
+        purchase = c.get("purchase_pricing", SUPPLY_PRICING_BY_TERMINAL[c["loading_terminal"]])
+        sale = formula_text(c["sale_pricing"]) if "sale_pricing" in c else "destination hub + basis, on arrival"
+        print(f"  {c['id']}  buy  {formula_text(purchase)}")
+        print(f"  {'':<7}  sell {sale}")
     print("\nOK")

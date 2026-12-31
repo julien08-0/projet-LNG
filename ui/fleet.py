@@ -1,8 +1,7 @@
 # ui/fleet.py
 # Fleet Management: add vessels for this session (class, capacity, starting
-# port). No business logic here beyond calling ui/fleet_state.py.
-# Also hosts the Disruption Simulator (ui/disruption.py) underneath, in the
-# same nav entry — see render_disruption() call at the bottom of render_fleet().
+# port). No business logic here beyond calling ui/fleet_state.py. Every
+# page re-optimizes with the session fleet.
 
 import sys
 import os
@@ -15,7 +14,6 @@ import streamlit as st
 from data.vessels   import VESSELS
 from data.terminals import TERMINALS
 from ui.fleet_state import get_fleet, add_vessel, remove_vessel, reset_fleet, VALID_VESSEL_CLASSES
-from ui.disruption  import render_disruption
 from ui.theme       import inject_theme, TEXT_PRIMARY, TEXT_MUTED
 from config import DEFAULT_LADEN_SPEED_KNOTS, BALLAST_SPEED_BONUS_KNOTS
 
@@ -23,7 +21,8 @@ from config import DEFAULT_LADEN_SPEED_KNOTS, BALLAST_SPEED_BONUS_KNOTS
 def render_fleet():
     inject_theme()
     st.title("Fleet Management")
-    st.caption("Add vessels for this session.")
+    st.caption("Add a vessel for this session: the scheduler, the spot desk and the risk pages all re-run "
+               "with it. Hire is costed at the 2025 spot charter rate of its class (opportunity cost).")
 
     with st.form("add_vessel_form", clear_on_submit=True):
         col1, col2 = st.columns(2)
@@ -83,10 +82,6 @@ def render_fleet():
         if st.button("Reset to base fleet"):
             reset_fleet()
             st.rerun()
-
-    st.divider()
-    st.subheader("Disruption Simulator")
-    render_disruption()
 
 
 if __name__ == "__main__":

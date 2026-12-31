@@ -1,5 +1,5 @@
 # core/physics.py
-# Physical calculations: boil-off, heel, ETA.
+# Physical calculations: boil-off, fuel, heel, ETA.
 # All parameters come from config.py — no magic numbers here.
 
 import sys
@@ -7,94 +7,70 @@ import os
 import math
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from datetime import datetime, timedelta
+
 from config import (
-    LNG_ENERGY_DENSITY_MMBTU_PER_M3,
-    BOILOFF_RATE,
-    HEEL_FRACTION,
-    DAILY_FUEL_CONSUMPTION_MMBTU,
-    BOG_TEMP_REFERENCE_CELSIUS,
-    BOG_TEMP_SENSITIVITY_PER_5C,
-    BOG_WARMUP_PENALTY_MULTIPLIER,
-    PRICE_HFO,
+    BOILOFF_RATE, HEEL_FRACTION, DAILY_FUEL_CONSUMPTION_MMBTU, BOG_TEMP_REFERENCE_CELSIUS,
+    BOG_TEMP_SENSITIVITY_PER_5C, BOG_WARMUP_PENALTY_MULTIPLIER, BOG_ANCHOR_RATE_FRACTION,
+    AMBIENT_TEMP_CELSIUS, LNG_ENERGY_DENSITY_MMBTU_PER_M3, BOG_HANDLING, RELIQUEFACTION_FUEL_PER_MMBTU,
 )
-
-
-# ---------------------------------------------------------------------------
-# Demurrage
-# ---------------------------------------------------------------------------
-
-def calculate_demurrage(delay_hours, daily_rate_usd):
-    """
-    Calculate demurrage cost for hours spent late against a laycan.
-
-    daily_rate_usd is the rate to apply — typically the cargo's own
-    contractual demurrage_rate_usd_day, falling back to config.DEMURRAGE_RATE
-    by vessel class when no contract-specific rate is available.
-
-    Returns a dict with:
-      demurrage_days : delay expressed in days
-      demurrage_usd  : total demurrage cost
-    """
-    demurrage_days = delay_hours / 24.0
-    demurrage_usd = demurrage_days * daily_rate_usd
-
-    return {
-        "demurrage_days": round(demurrage_days, 3),
-        "demurrage_usd":  round(demurrage_usd, 2),
-    }
 
 
 # ---------------------------------------------------------------------------
 # Boil-off
 # ---------------------------------------------------------------------------
 
-def calculate_boiloff(cargo_volume_mmbtu, transit_days, vessel_class,
-                       ambient_temp_celsius=25.0, heel_was_sufficient=True):
+def calculate_boiloff(cargo_volume_mmbtu, days, vessel_class, ambient_temp_celsius=AMBIENT_TEMP_CELSIUS,
+                      heel_was_sufficient=True, at_anchor=False):
     """
-    Calculate boil-off gas (BOG) for a transit leg.
+    Boil-off over `days` — exponential, not linear: the gas that evaporates
+    each day is a fraction of what is still in the tank, not of the
+    original load (a linear model overstates the loss on long voyages).
 
-    Exponential decay, not linear: the gas that evaporates is a fraction of
-    what's still IN the tank, not of the original load — the same reason
-    radioactive decay or drug elimination is exponential, not linear. A
-    linear model (volume_initial x rate x days) overstates the loss on
-    long transits, since it keeps "charging" the daily rate against gas
-    that has already boiled off. Negligible difference under ~10 days;
-    increasingly wrong beyond 30 (this project's other long legs — the
-    big spot-market ballasts to Sabine Pass — are exactly where it
-    mattered enough to fix).
-
-    Returns a dict with:
-      gross_bog_mmbtu       : total gas evolved
-      bog_used_as_fuel_mmbtu: portion consumed by engines
-      volume_delivered_mmbtu: commercial volume at arrival
-      bunker_saving_usd     : USD saved by burning BOG instead of HFO
+    Returns gross_bog_mmbtu (gas evolved) and volume_delivered_mmbtu.
     """
-    base_rate = BOILOFF_RATE[vessel_class]
-
-    # Temperature correction
-    temp_delta = max(0.0, ambient_temp_celsius - BOG_TEMP_REFERENCE_CELSIUS)
-    temp_factor = 1.0 + (temp_delta / 5.0) * BOG_TEMP_SENSITIVITY_PER_5C
-
-    # Warm-up penalty if heel was insufficient
+    temp_factor = 1.0 + max(0.0, ambient_temp_celsius - BOG_TEMP_REFERENCE_CELSIUS) / 5.0 * BOG_TEMP_SENSITIVITY_PER_5C
     if not heel_was_sufficient:
         temp_factor *= BOG_WARMUP_PENALTY_MULTIPLIER
+    rate = BOILOFF_RATE[vessel_class] * temp_factor * (BOG_ANCHOR_RATE_FRACTION if at_anchor else 1.0)
 
-    effective_rate = base_rate * temp_factor
-
-    volume_delivered = cargo_volume_mmbtu * math.exp(-effective_rate * transit_days)
-    gross_bog = cargo_volume_mmbtu - volume_delivered
-
-    daily_fuel = DAILY_FUEL_CONSUMPTION_MMBTU[vessel_class]
-    engine_demand = daily_fuel * transit_days
-    bog_as_fuel = min(gross_bog, engine_demand)
-
-    bunker_saving = bog_as_fuel * PRICE_HFO
-
+    delivered = cargo_volume_mmbtu * math.exp(-rate * max(days, 0.0))
     return {
-        "gross_bog_mmbtu":        round(gross_bog, 2),
-        "bog_used_as_fuel_mmbtu": round(bog_as_fuel, 2),
-        "volume_delivered_mmbtu": round(volume_delivered, 2),
-        "bunker_saving_usd":      round(bunker_saving, 2),
+        "gross_bog_mmbtu":        round(cargo_volume_mmbtu - delivered, 2),
+        "volume_delivered_mmbtu": round(delivered, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fuel
+# ---------------------------------------------------------------------------
+
+def boiloff_and_fuel(vessel_class, laden_sea_days, ballast_sea_days, laden_bog_mmbtu, anchor_bog_mmbtu=0.0):
+    """
+    Where the boil-off goes, and how much propulsion fuel must be bought
+    (config.BOG_HANDLING):
+      1. burnt as fuel — laden, up to the engines' demand, if they burn gas;
+      2. reliquefied — a share of what isn't burnt (surplus at sea, all
+         the boil-off at anchor) goes back to the tanks, for a fuel cost;
+      3. flared in the gas combustion unit — the rest, lost.
+    Ballast propulsion is all bought fuel.
+
+    Returns energy_demand_mmbtu, bog_burnt_mmbtu, bog_reliquefied_mmbtu,
+    bog_flared_mmbtu, fuel_bought_mmbtu.
+    """
+    handling = BOG_HANDLING[vessel_class]
+    daily = DAILY_FUEL_CONSUMPTION_MMBTU[vessel_class]
+    laden_demand, ballast_demand = daily * laden_sea_days, daily * ballast_sea_days
+    burnt = min(laden_bog_mmbtu, laden_demand) if handling["burns_gas"] else 0.0
+    surplus = laden_bog_mmbtu - burnt + anchor_bog_mmbtu
+    reliquefied = surplus * handling["reliq"]
+    fuel_bought = laden_demand - burnt + ballast_demand + reliquefied * RELIQUEFACTION_FUEL_PER_MMBTU
+    return {
+        "energy_demand_mmbtu":   round(laden_demand + ballast_demand, 1),
+        "bog_burnt_mmbtu":       round(burnt, 1),
+        "bog_reliquefied_mmbtu": round(reliquefied, 1),
+        "bog_flared_mmbtu":      round(surplus - reliquefied, 1),
+        "fuel_bought_mmbtu":     round(fuel_bought, 1),
     }
 
 
@@ -102,96 +78,54 @@ def calculate_boiloff(cargo_volume_mmbtu, transit_days, vessel_class,
 # Heel
 # ---------------------------------------------------------------------------
 
-def calculate_heel_requirement(vessel_capacity_m3, vessel_class, actual_heel_m3=None,
-                                ballast_days=0.0, ambient_temp_celsius=25.0):
+def calculate_heel_requirement(vessel_capacity_m3, vessel_class, actual_heel_m3=None, ballast_days=0.0):
     """
-    Calculate minimum heel requirement and check compliance.
+    Heel a vessel must carry at departure so that HEEL_FRACTION of its
+    capacity is still on board when it arrives to load — the heel boils
+    off during the ballast leg like any cargo.
 
-    HEEL_FRACTION (config.py) is the heel a vessel needs to still HAVE on
-    arrival — not what it needs to leave with. The heel boils off during
-    the ballast leg exactly like cargo does (same LNG, same tanks), so a
-    long ballast erodes it. ballast_days=0 (the default) reduces to the
-    original flat-fraction behavior; pass the actual ballast leg length to
-    size the heel a vessel must carry AT DEPARTURE so the base fraction is
-    still there when it arrives to load.
-
-    Returns a dict with:
-      required_heel_m3 : minimum heel needed at departure
-      actual_heel_m3    : what the vessel retains
-      is_sufficient     : True if actual >= required
-      erosion_m3        : how much of the departure heel boils off over
-                           ballast_days (0 if ballast_days=0)
+    Returns required_heel_m3, actual_heel_m3, is_sufficient, deficit_m3, erosion_m3.
     """
-    fraction = HEEL_FRACTION[vessel_class]
-    base_required_m3 = vessel_capacity_m3 * fraction
-
+    base_required = vessel_capacity_m3 * HEEL_FRACTION[vessel_class]
     if ballast_days > 0:
-        # Same physics as calculate_boiloff, applied to the heel volume
-        # itself: how much heel survives ballast_days of erosion, and so
-        # how much more you must depart with to still have base_required_m3
-        # left on arrival.
-        retention = calculate_boiloff(base_required_m3, ballast_days, vessel_class,
-                                       ambient_temp_celsius)["volume_delivered_mmbtu"] / base_required_m3
-        required_m3 = base_required_m3 / retention
-        erosion_m3 = required_m3 - base_required_m3
+        retention = calculate_boiloff(base_required, ballast_days, vessel_class)["volume_delivered_mmbtu"] / base_required
+        required = base_required / retention
     else:
-        required_m3 = base_required_m3
-        erosion_m3 = 0.0
-
-    if actual_heel_m3 is None:
-        actual_heel_m3 = required_m3
-
-    is_sufficient = actual_heel_m3 >= required_m3
-
+        required = base_required
+    actual = required if actual_heel_m3 is None else actual_heel_m3
     return {
-        "required_heel_m3": round(required_m3, 1),
-        "actual_heel_m3":   round(actual_heel_m3, 1),
-        "is_sufficient":    is_sufficient,
-        "deficit_m3":       round(max(0.0, required_m3 - actual_heel_m3), 1),
-        "erosion_m3":       round(erosion_m3, 1),
+        "required_heel_m3": round(required, 1),
+        "actual_heel_m3":   round(actual, 1),
+        "is_sufficient":    actual >= required,
+        "deficit_m3":       round(max(0.0, required - actual), 1),
+        "erosion_m3":       round(required - base_required, 1),
     }
 
 
-def calculate_heel_remaining(current_heel_m3, vessel_class, days_elapsed, ambient_temp_celsius=25.0):
-    """
-    How much heel is left after days_elapsed of ballast erosion — used to
-    animate the fill level during the ballast leg (ui/map.py) instead of
-    treating heel as a flat floor the whole time it's aboard.
-    """
+def calculate_heel_remaining(current_heel_m3, vessel_class, days_elapsed):
+    """Heel left after days_elapsed of ballast — animates the tank level."""
     if days_elapsed <= 0 or current_heel_m3 <= 0:
         return current_heel_m3
-    retained_fraction = calculate_boiloff(
-        current_heel_m3, days_elapsed, vessel_class, ambient_temp_celsius
-    )["volume_delivered_mmbtu"] / current_heel_m3
-    return current_heel_m3 * retained_fraction
+    return calculate_boiloff(current_heel_m3, days_elapsed, vessel_class)["volume_delivered_mmbtu"]
+
+
+def loadable_volume_mmbtu(vessel, ballast_days=0.0):
+    """Commercially loadable volume: tank capacity minus the heel it must keep."""
+    heel = calculate_heel_requirement(vessel["capacity_m3"], vessel["vessel_class"], ballast_days=ballast_days)
+    return (vessel["capacity_m3"] - heel["required_heel_m3"]) * LNG_ENERGY_DENSITY_MMBTU_PER_M3
 
 
 # ---------------------------------------------------------------------------
 # ETA
 # ---------------------------------------------------------------------------
 
-def calculate_eta(departure_date_iso, distance_nm, speed_knots,
-                   weather_delay_hours=0.0, canal_delay_hours=0.0):
-    """
-    Calculate ETA for a transit leg.
-
-    Returns a dict with:
-      transit_days : total transit time in days
-      eta_iso      : estimated arrival datetime (ISO format)
-    """
-    from datetime import datetime, timedelta
-
-    transit_hours = distance_nm / speed_knots
-    total_hours = transit_hours + weather_delay_hours + canal_delay_hours
-
-    departure = datetime.fromisoformat(departure_date_iso)
-    arrival = departure + timedelta(hours=total_hours)
-
-    return {
-        "transit_hours": round(total_hours, 2),
-        "transit_days":  round(total_hours / 24.0, 3),
-        "eta_iso":       arrival.isoformat(timespec="minutes"),
-    }
+def calculate_eta(departure, distance_nm, speed_knots, weather_delay_hours=0.0, canal_delay_hours=0.0):
+    """Arrival time of a sea leg. `departure` is a datetime or ISO string.
+    Returns sea_days (incl. weather and canal time) and eta (datetime)."""
+    if isinstance(departure, str):
+        departure = datetime.fromisoformat(departure)
+    hours = distance_nm / speed_knots + weather_delay_hours + canal_delay_hours
+    return {"sea_days": hours / 24.0, "eta": departure + timedelta(hours=hours)}
 
 
 # ---------------------------------------------------------------------------
@@ -199,87 +133,43 @@ def calculate_eta(departure_date_iso, distance_nm, speed_knots,
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    from data.vessels   import VESSELS
-    from data.cargoes   import CARGOES
-    from data.terminals import TERMINALS
-    from core.routing   import build_route
-
     print("=== core/physics.py ===")
 
-    vessel = next(v for v in VESSELS if v["id"] == "VESSEL-QF-02")
-    cargo  = next(c for c in CARGOES if c["id"] == "LNG-C03")
-    terms  = {t["id"]: t for t in TERMINALS}
-    route  = build_route(terms[cargo["loading_terminal"]], terms[cargo["discharge_terminal"]])
+    print("\n-- Exponential vs linear boil-off (30 days, TFDE, reference temperature) --")
+    bog = calculate_boiloff(3_000_000, 30, "TFDE", ambient_temp_celsius=BOG_TEMP_REFERENCE_CELSIUS)
+    linear = 3_000_000 * BOILOFF_RATE["TFDE"] * 30
+    print(f"  exponential {bog['gross_bog_mmbtu']:,.0f} mmBtu vs linear {linear:,.0f} mmBtu")
+    assert bog["gross_bog_mmbtu"] < linear
 
-    print(f"\nVessel: {vessel['id']} ({vessel['vessel_class']})")
-    print(f"Cargo:  {cargo['id']} ({cargo['volume_mmbtu']:,} mmBtu)")
-    print(f"Route:  {route['origin_id']} -> {route['destination_id']} ({route['distance_nm']:,} nm)")
+    print("\n-- At anchor the tanks boil off at a reduced rate --")
+    sea = calculate_boiloff(3_000_000, 5, "TFDE")["gross_bog_mmbtu"]
+    anchor = calculate_boiloff(3_000_000, 5, "TFDE", at_anchor=True)["gross_bog_mmbtu"]
+    print(f"  5 days: {sea:,.0f} mmBtu at sea, {anchor:,.0f} mmBtu at anchor")
+    assert anchor < sea
 
-    # 1. ETA
-    eta = calculate_eta(
-        departure_date_iso=cargo["laycan_start"],
-        distance_nm=route["distance_nm"],
-        speed_knots=vessel["laden_speed_knots"],
-        weather_delay_hours=route["weather_delay_hours"],
-        canal_delay_hours=route["canal_delay_hours"],
-    )
-    print(f"\n-- ETA --")
-    print(f"  Transit days : {eta['transit_days']}")
-    print(f"  ETA          : {eta['eta_iso']}")
+    print("\n-- Boil-off handling: burnt, reliquefied or flared (13d laden, 12d ballast, 2d at anchor) --")
+    for cls in ("TFDE", "MEGI", "Q-Flex"):
+        sea_bog = calculate_boiloff(3_200_000, 13, cls)["gross_bog_mmbtu"]
+        anchor_bog = calculate_boiloff(3_200_000, 2, cls, at_anchor=True)["gross_bog_mmbtu"]
+        f = boiloff_and_fuel(cls, 13, 12, sea_bog, anchor_bog)
+        total = sea_bog + anchor_bog
+        print(f"  {cls:<6} BOG {total:>7,.0f}: burnt {f['bog_burnt_mmbtu']:>7,.0f}  reliquefied "
+              f"{f['bog_reliquefied_mmbtu']:>7,.0f}  flared {f['bog_flared_mmbtu']:>6,.0f}  fuel bought "
+              f"{f['fuel_bought_mmbtu']:>7,.0f} mmBtu")
+        assert abs(f["bog_burnt_mmbtu"] + f["bog_reliquefied_mmbtu"] + f["bog_flared_mmbtu"] - total) < 1
+        if cls == "TFDE":
+            assert f["bog_reliquefied_mmbtu"] == 0 and f["bog_flared_mmbtu"] >= anchor_bog - 1
+        if cls == "Q-Flex":
+            assert f["bog_burnt_mmbtu"] == 0 and f["bog_flared_mmbtu"] < 0.05 * total
+            assert f["fuel_bought_mmbtu"] > f["energy_demand_mmbtu"]   # + reliquefaction power
 
-    # 2. Boil-off over that transit
-    bog = calculate_boiloff(
-        cargo_volume_mmbtu=cargo["volume_mmbtu"],
-        transit_days=eta["transit_days"],
-        vessel_class=vessel["vessel_class"],
-        ambient_temp_celsius=30.0,
-    )
-    print(f"\n-- Boil-off --")
-    print(f"  Gross BOG        : {bog['gross_bog_mmbtu']:,.0f} mmBtu")
-    print(f"  BOG used as fuel : {bog['bog_used_as_fuel_mmbtu']:,.0f} mmBtu")
-    print(f"  Volume delivered : {bog['volume_delivered_mmbtu']:,.0f} mmBtu")
-    print(f"  Bunker saving    : ${bog['bunker_saving_usd']:,.0f}")
+    print("\n-- Heel: a longer ballast needs more heel at departure --")
+    for days in (0, 10, 25):
+        h = calculate_heel_requirement(160_000, "TFDE", ballast_days=days)
+        print(f"  {days:>2}d ballast -> {h['required_heel_m3']:,.0f} m3 (+{h['erosion_m3']:,.0f})")
+    assert calculate_heel_requirement(160_000, "TFDE", ballast_days=25)["erosion_m3"] > 0
+    assert calculate_heel_remaining(6_400, "TFDE", 20) < 6_400
 
-    # 3. Heel
-    heel = calculate_heel_requirement(
-        vessel_capacity_m3=vessel["capacity_m3"],
-        vessel_class=vessel["vessel_class"],
-        actual_heel_m3=vessel["current_heel_m3"],
-    )
-    print(f"\n-- Heel (no ballast, flat fraction) --")
-    print(f"  Required heel : {heel['required_heel_m3']:,.0f} m3")
-    print(f"  Actual heel   : {heel['actual_heel_m3']:,.0f} m3")
-    print(f"  Sufficient    : {heel['is_sufficient']}")
-
-    print(f"\n-- Heel requirement vs ballast duration ({vessel['vessel_class']}) --")
-    for ballast_days in [0, 5, 15, 25]:
-        h = calculate_heel_requirement(vessel["capacity_m3"], vessel["vessel_class"], ballast_days=ballast_days)
-        print(f"  {ballast_days:>2}d ballast -> required {h['required_heel_m3']:>8,.0f} m3 "
-              f"(+{h['erosion_m3']:>6,.0f} m3 vs flat fraction)")
-
-    print(f"\n-- Heel erosion over an actual ballast leg --")
-    heel_m3 = vessel["current_heel_m3"]
-    for days in [0, 5, 10, 20]:
-        remaining = calculate_heel_remaining(heel_m3, vessel["vessel_class"], days)
-        print(f"  day {days:>2}: {remaining:>8,.0f} m3 remaining (started with {heel_m3:,.0f})")
-    assert calculate_heel_remaining(heel_m3, vessel["vessel_class"], 0) == heel_m3
-    assert calculate_heel_remaining(heel_m3, vessel["vessel_class"], 20) < heel_m3
-
-    print(f"\n-- Exponential vs linear sanity check (long transit) --")
-    # ambient = reference temp -> temp_factor is exactly 1.0, so both sides
-    # use the identical base rate and the comparison isolates linear-vs-
-    # exponential, not an accidental side effect of the temperature term.
-    bog_30d = calculate_boiloff(3_000_000, 30, "TFDE", ambient_temp_celsius=BOG_TEMP_REFERENCE_CELSIUS)
-    linear_equivalent = 3_000_000 * BOILOFF_RATE["TFDE"] * 30
-    print(f"  Exponential gross BOG (30d) : {bog_30d['gross_bog_mmbtu']:,.0f} mmBtu")
-    print(f"  Naive linear equivalent     : {linear_equivalent:,.0f} mmBtu")
-    assert bog_30d["gross_bog_mmbtu"] < linear_equivalent, "exponential must lose less than naive linear"
-
-    # 4. Demurrage
-    demurrage = calculate_demurrage(delay_hours=30.0, daily_rate_usd=cargo["demurrage_rate_usd_day"])
-    print(f"\n-- Demurrage --")
-    print(f"  Delay          : 30.0h ({demurrage['demurrage_days']} days)")
-    print(f"  Rate           : ${cargo['demurrage_rate_usd_day']:,.0f}/day")
-    print(f"  Demurrage cost : ${demurrage['demurrage_usd']:,.0f}")
-
+    eta = calculate_eta("2025-03-05T00:00", 5_000, 17.0, 24, 0)
+    print(f"\n-- ETA: 5,000 nm at 17 kn + 24h weather -> {eta['sea_days']:.2f} days, {eta['eta']}")
     print("\nOK")
